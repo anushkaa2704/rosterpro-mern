@@ -98,7 +98,39 @@ These are evaluation credentials, not production credentials. Replace or disable
 
 ## Screenshots and Demo
 
-**Submission placeholder:** screenshots and a hosted demonstration link are not included yet. Add screenshots of the Admin, Pod Lead, and Employee workflows here before submission if available.
+### Landing Page
+
+![Landing Page Hero](docs/screenshots/landing-hero.jpg)
+
+![Built for Every Stakeholder](docs/screenshots/landing-stakeholders.jpg)
+
+### RBAC Login Portal
+
+![RBAC Login Portal](docs/screenshots/login-portal.png)
+
+### Super Admin Dashboard
+
+![Super Admin Organization Overview](docs/screenshots/admin-overview.png)
+
+![Super Admin Workforce and Pods](docs/screenshots/admin-workforce.png)
+
+![Super Admin Brand Directory](docs/screenshots/admin-brands.png)
+
+![Super Admin Operating Calendars](docs/screenshots/admin-calendars.png)
+
+![Super Admin Master Roster](docs/screenshots/admin-roster.png)
+
+![Super Admin Leave Governance](docs/screenshots/admin-leaves.png)
+
+### Pod Lead Dashboard
+
+![Pod Lead Pod Employees](docs/screenshots/pod-lead-dashboard.png)
+
+![Pod Lead Leave Approvals](docs/screenshots/pod-lead-leaves.png)
+
+### Employee Dashboard & Demo Link
+
+**Pending:** Employee dashboard screenshots are not yet included because `/employee` currently hits a runtime error on its default `AvailabilityCalendar` tab (API response shape mismatch). A hosted demonstration link can also be added here before submission.
 
 ## AI Development Experience (Code0)
 
@@ -118,4 +150,4 @@ Code0 (`frigga.code0`) supported repository exploration, implementation, and ver
 - One-click demo login is for evaluation only and is disabled in production; it can also be disabled elsewhere with `ENABLE_DEMO_LOGIN=false`.
 - MongoDB transactions require a replica set; use an Atlas configuration that supports transactions.
 - The frontend's full ESLint run currently reports 327 errors and 20 warnings, including existing unused-import and React hook diagnostics. The production build passes; lint cleanup remains separate work.
-- Screenshots and a hosted demo link remain to be added; see the placeholder above.
+- Screenshots for the Employee dashboard and a hosted demo link remain to be added; see the Screenshots and Demo section above.
