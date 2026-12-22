@@ -67,12 +67,12 @@ export const workloadBalancingService = {
       };
     });
 
-    // Sort deterministically: lowest score first, tie-break by employee ID ascending
+    // Sort deterministically: lowest score first, tie-break by employee ID ascending (supports ObjectId strings)
     scored.sort((a, b) => {
       if (a.score !== b.score) {
         return a.score - b.score;
       }
-      return a.employee.id - b.employee.id;
+      return String(a.employee.id).localeCompare(String(b.employee.id));
     });
 
     return scored;

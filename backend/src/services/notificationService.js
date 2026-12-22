@@ -1,10 +1,15 @@
-import { query } from '../database/db.js';
+import mongoose from 'mongoose';
+import { Notification } from '../models/index.js';
+
+function toValidObjectId(val) {
+  return val && mongoose.Types.ObjectId.isValid(String(val)) ? String(val) : null;
+}
 
 export const notificationService = {
   /**
-   * Create a new notification
+   * Create a new notification in MongoDB
    */
-  createNotification: ({
+  createNotification: async ({
     userId = null,
     role = null,
     podId = null,
@@ -15,20 +20,18 @@ export const notificationService = {
     metadata = null
   }) => {
     try {
-      const res = query.run(`
-        INSERT INTO notifications (user_id, role, pod_id, type, title, message, link, is_read, metadata_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
-      `, [
-        userId ? parseInt(userId, 10) : null,
-        role || null,
-        podId ? parseInt(podId, 10) : null,
+      const doc = await Notification.create({
+        userId: toValidObjectId(userId),
+        role: role || null,
+        podId: toValidObjectId(podId),
         type,
         title,
         message,
         link,
-        metadata ? (typeof metadata === 'object' ? JSON.stringify(metadata) : String(metadata)) : null
-      ]);
-      return res.lastInsertRowid;
+        isRead: false,
+        metadataJson: metadata || null
+      });
+      return doc._id.toString();
     } catch (err) {
       console.error('[notificationService.createNotification Error]', err);
       return null;
@@ -38,49 +41,41 @@ export const notificationService = {
   /**
    * Fetch notifications scoped to the requesting user
    */
-  getNotifications: ({ userId, role, podId = null, limit = 50 }) => {
+  getNotifications: async ({ userId, role, podId = null, limit = 50 }) => {
     try {
-      let sql = `
-        SELECT * FROM notifications
-        WHERE (user_id = ?)
-           OR (user_id IS NULL AND (role = ? OR role = 'ALL'))
-      `;
-      const params = [userId, role];
-
-      if (role === 'POD_LEAD' && podId) {
-        sql += ` OR (pod_id = ? AND role = 'POD_LEAD')`;
-        params.push(podId);
+      const validUserId = toValidObjectId(userId);
+      const validPodId = toValidObjectId(podId);
+      const orClauses = [{ userId: null, role: { $in: [role, 'ALL'] } }];
+      if (validUserId) orClauses.push({ userId: validUserId });
+      if (role === 'POD_LEAD' && validPodId) {
+        orClauses.push({ podId: validPodId, role: 'POD_LEAD' });
       }
 
-      sql += ` ORDER BY created_at DESC LIMIT ?`;
-      params.push(parseInt(limit, 10) || 50);
+      const filter = { $or: orClauses };
+      const limitVal = parseInt(limit, 10) || 50;
 
-      const notifications = query.all(sql, params);
+      const [docs, unreadCount] = await Promise.all([
+        Notification.find(filter).sort({ createdAt: -1 }).limit(limitVal).lean(),
+        Notification.countDocuments({ ...filter, isRead: false })
+      ]);
 
-      // Calculate unread count
-      let countSql = `
-        SELECT COUNT(*) as unread FROM notifications
-        WHERE is_read = 0
-          AND (
-            (user_id = ?)
-            OR (user_id IS NULL AND (role = ? OR role = 'ALL'))
-      `;
-      const countParams = [userId, role];
+      const notifications = docs.map((n) => ({
+        id: n._id.toString(),
+        user_id: n.userId ? n.userId.toString() : null,
+        role: n.role || null,
+        pod_id: n.podId ? n.podId.toString() : null,
+        type: n.type,
+        title: n.title,
+        message: n.message,
+        link: n.link || null,
+        is_read: Boolean(n.isRead),
+        metadata_json: n.metadataJson ? JSON.stringify(n.metadataJson) : null,
+        created_at: n.createdAt
+      }));
 
-      if (role === 'POD_LEAD' && podId) {
-        countSql += ` OR (pod_id = ? AND role = 'POD_LEAD')`;
-        countParams.push(podId);
-      }
-      countSql += `)`;
-
-      const unreadCount = query.get(countSql, countParams)?.unread || 0;
-
-      return {
-        notifications,
-        unreadCount
-      };
+      return { notifications, unreadCount };
     } catch (err) {
-      // Notifications table is optional; silently return empty state
+      console.error('[notificationService.getNotifications Error]', err);
       return { notifications: [], unreadCount: 0 };
     }
   },
@@ -88,14 +83,17 @@ export const notificationService = {
   /**
    * Mark a single notification as read
    */
-  markAsRead: (notificationId, userId, role) => {
+  markAsRead: async (notificationId, userId, role) => {
     try {
-      query.run(`
-        UPDATE notifications 
-        SET is_read = 1 
-        WHERE id = ? 
-          AND (user_id = ? OR user_id IS NULL OR role = ? OR role = 'ALL')
-      `, [notificationId, userId, role]);
+      if (!mongoose.Types.ObjectId.isValid(String(notificationId))) return false;
+      const validUserId = toValidObjectId(userId);
+      const orClauses = [{ userId: null }, { role }, { role: 'ALL' }];
+      if (validUserId) orClauses.push({ userId: validUserId });
+
+      await Notification.updateOne(
+        { _id: notificationId, $or: orClauses },
+        { $set: { isRead: true } }
+      );
       return true;
     } catch (err) {
       console.error('[notificationService.markAsRead Error]', err);
@@ -106,20 +104,17 @@ export const notificationService = {
   /**
    * Mark all notifications as read for current user
    */
-  markAllAsRead: (userId, role, podId = null) => {
+  markAllAsRead: async (userId, role, podId = null) => {
     try {
-      let sql = `
-        UPDATE notifications 
-        SET is_read = 1 
-        WHERE (user_id = ?)
-           OR (user_id IS NULL AND (role = ? OR role = 'ALL'))
-      `;
-      const params = [userId, role];
-      if (role === 'POD_LEAD' && podId) {
-        sql += ` OR (pod_id = ? AND role = 'POD_LEAD')`;
-        params.push(podId);
+      const validUserId = toValidObjectId(userId);
+      const validPodId = toValidObjectId(podId);
+      const orClauses = [{ userId: null, role: { $in: [role, 'ALL'] } }];
+      if (validUserId) orClauses.push({ userId: validUserId });
+      if (role === 'POD_LEAD' && validPodId) {
+        orClauses.push({ podId: validPodId, role: 'POD_LEAD' });
       }
-      query.run(sql, params);
+
+      await Notification.updateMany({ $or: orClauses }, { $set: { isRead: true } });
       return true;
     } catch (err) {
       console.error('[notificationService.markAllAsRead Error]', err);
@@ -127,4 +122,3 @@ export const notificationService = {
     }
   }
 };
-

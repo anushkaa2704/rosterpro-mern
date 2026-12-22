@@ -34,7 +34,7 @@ export default function Hero() {
         <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-[#242428]/85 border border-white/10 shadow-lg backdrop-blur-md mb-6">
           <span className="w-2 h-2 rounded-full bg-[#FF4D6D] animate-ping" />
           <span className="text-[10px] sm:text-[11px] font-bold tracking-[0.2em] text-[#C5C5C8] uppercase font-mono">
-            DATASTRAW CX INFRASTRUCTURE • HEURISTIC SOLVER
+            MULTI-BRAND D2C OPERATIONS • HEURISTIC SOLVER
           </span>
         </div>
 

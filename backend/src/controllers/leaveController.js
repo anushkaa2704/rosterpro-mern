@@ -1,36 +1,114 @@
-import { query } from '../database/db.js';
+import mongoose from 'mongoose';
+import {
+  User,
+  PodMembership,
+  LeaveRequest,
+  LeavePolicy,
+  EmployeeLeaveBalance,
+  LEAVE_STATUSES
+} from '../models/index.js';
 import { logAuditEvent } from '../middleware/rbac.js';
 import { notificationService } from '../services/notificationService.js';
 
-/**
- * Calculate duration in days between two YYYY-MM-DD date strings
- */
+function isValidId(val) {
+  return Boolean(val) && mongoose.Types.ObjectId.isValid(String(val));
+}
+
 function calculateDays(startDateStr, endDateStr, isHalfDay = false) {
   if (isHalfDay) return 0.5;
   const start = new Date(startDateStr);
   const end = new Date(endDateStr);
-  const diffTime = end.getTime() - start.getTime();
-  const diffDays = Math.round(diffTime / (1000 * 60 * 60 * 24)) + 1;
+  const diffDays = Math.round((end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24)) + 1;
   return Math.max(diffDays, 1);
+}
+
+function serializeLeave(lr, membershipMap = new Map()) {
+  const uid = lr.userId?._id?.toString() || lr.userId?.toString() || null;
+  const membership = uid ? membershipMap.get(uid) : null;
+  const approverId = lr.approverId?._id?.toString() || lr.approverId?.toString() || null;
+  const reviewedBy = lr.reviewedBy?._id?.toString() || lr.reviewedBy?.toString() || null;
+
+  return {
+    // camelCase canonical fields
+    id: lr._id.toString(),
+    userId: uid,
+    leaveType: lr.leaveType,
+    startDate: lr.startDate,
+    endDate: lr.endDate,
+    durationDays: lr.durationDays,
+    isHalfDay: Boolean(lr.isHalfDay),
+    halfDayPeriod: lr.halfDayPeriod || null,
+    reason: lr.reason,
+    status: lr.status,
+    podLeadRecommendation: lr.podLeadRecommendation || null,
+    approverId,
+    approvalComments: lr.approvalComments || null,
+    reviewedBy,
+    reviewedAt: lr.reviewedAt || null,
+    cancelledAt: lr.cancelledAt || null,
+    createdAt: lr.createdAt,
+    updatedAt: lr.updatedAt,
+    // snake_case compatibility keys used by legacy dashboards
+    user_id: uid,
+    leave_type: lr.leaveType,
+    start_date: lr.startDate,
+    end_date: lr.endDate,
+    duration_days: lr.durationDays,
+    is_half_day: Boolean(lr.isHalfDay),
+    half_day_period: lr.halfDayPeriod || null,
+    pod_lead_recommendation: lr.podLeadRecommendation || null,
+    approver_id: approverId,
+    approval_comments: lr.approvalComments || null,
+    reviewed_by: reviewedBy,
+    review_notes: lr.reviewNotes || lr.approvalComments || null,
+    reviewed_at: lr.reviewedAt || null,
+    cancelled_at: lr.cancelledAt || null,
+    created_at: lr.createdAt,
+    updated_at: lr.updatedAt,
+    // populated user & pod details
+    employee_name: lr.userId?.name || null,
+    employee_email: lr.userId?.email || null,
+    employee_id: lr.userId?.employeeId || null,
+    pod_id: membership?.podId?._id?.toString() || null,
+    pod_name: membership?.podId?.name || null
+  };
+}
+
+async function ensureBalanceDoc(userId, leaveType, year) {
+  let bal = await EmployeeLeaveBalance.findOne({ userId, leaveType, year });
+  if (!bal) {
+    const policy = await LeavePolicy.findOne({ leaveType }).lean();
+    const allowance = policy?.annualAllowance ?? 12.0;
+    bal = await EmployeeLeaveBalance.create({
+      userId,
+      leaveType,
+      year,
+      allocatedDays: allowance,
+      usedDays: 0,
+      pendingDays: 0,
+      remainingDays: allowance
+    });
+  }
+  return bal;
 }
 
 export const leaveController = {
   /**
    * Get Leave Policies catalog
-   * Public to authenticated users
    */
-  getLeavePolicies: (req, res) => {
+  getLeavePolicies: async (req, res) => {
     try {
-      const policies = query.all(`
-        SELECT id, leave_type, name, annual_allowance, is_paid, carry_forward_max, requires_approval, description
-        FROM leave_policies
-        ORDER BY is_paid DESC, id ASC
-      `).map(p => ({
-        ...p,
-        is_paid: Boolean(p.is_paid),
-        requires_approval: Boolean(p.requires_approval)
+      const docs = await LeavePolicy.find({}).sort({ isPaid: -1, createdAt: 1 }).lean();
+      const policies = docs.map((p) => ({
+        id: p._id.toString(),
+        leave_type: p.leaveType,
+        name: p.name,
+        annual_allowance: p.annualAllowance,
+        is_paid: Boolean(p.isPaid),
+        carry_forward_max: p.carryForwardMax,
+        requires_approval: Boolean(p.requiresApproval),
+        description: p.description || ''
       }));
-
       return res.json({ success: true, policies });
     } catch (error) {
       console.error('[leaveController.getLeavePolicies Error]', error);
@@ -39,46 +117,48 @@ export const leaveController = {
   },
 
   /**
-   * Create or update a leave policy
-   * Admin only
+   * Create or update a leave policy (Admin only)
    */
-  saveLeavePolicy: (req, res) => {
+  saveLeavePolicy: async (req, res) => {
     try {
-      const { id, leave_type, name, annual_allowance, is_paid, carry_forward_max, requires_approval, description } = req.body;
+      const {
+        id,
+        leave_type,
+        name,
+        annual_allowance,
+        is_paid = true,
+        carry_forward_max = 0,
+        requires_approval = true,
+        description = ''
+      } = req.body;
 
       if (!leave_type || !name || annual_allowance === undefined) {
-        return res.status(400).json({ success: false, message: 'leave_type, name, and annual_allowance are required.' });
+        return res.status(400).json({
+          success: false,
+          message: 'leave_type, name, and annual_allowance are required.'
+        });
       }
 
-      if (id) {
-        query.run(`
-          UPDATE leave_policies
-          SET name = ?, annual_allowance = ?, is_paid = ?, carry_forward_max = ?, requires_approval = ?, description = ?
-          WHERE id = ?
-        `, [
-          name.trim(),
-          parseFloat(annual_allowance) || 0,
-          is_paid ? 1 : 0,
-          parseInt(carry_forward_max, 10) || 0,
-          requires_approval ? 1 : 0,
-          description ? description.trim() : '',
-          id
-        ]);
-        logAuditEvent(req.user.id, 'UPDATE_LEAVE_POLICY', `Updated leave policy ${leave_type}`);
+      const payload = {
+        name: name.trim(),
+        annualAllowance: parseFloat(annual_allowance) || 0,
+        isPaid: Boolean(is_paid),
+        carryForwardMax: parseInt(carry_forward_max, 10) || 0,
+        requiresApproval: Boolean(requires_approval),
+        description: description ? description.trim() : ''
+      };
+
+      if (id && isValidId(id)) {
+        await LeavePolicy.updateOne({ _id: id }, { $set: payload });
+        await logAuditEvent(req.user.id, 'UPDATE_LEAVE_POLICY', 'LEAVE_POLICY', id, `Updated leave policy ${leave_type}`);
       } else {
-        query.run(`
-          INSERT INTO leave_policies (leave_type, name, annual_allowance, is_paid, carry_forward_max, requires_approval, description)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-        `, [
-          leave_type.trim().toUpperCase(),
-          name.trim(),
-          parseFloat(annual_allowance) || 0,
-          is_paid ? 1 : 0,
-          parseInt(carry_forward_max, 10) || 0,
-          requires_approval ? 1 : 0,
-          description ? description.trim() : ''
-        ]);
-        logAuditEvent(req.user.id, 'CREATE_LEAVE_POLICY', `Created leave policy ${leave_type}`);
+        const cleanType = leave_type.trim().toUpperCase();
+        const doc = await LeavePolicy.findOneAndUpdate(
+          { leaveType: cleanType },
+          { $set: { ...payload, leaveType: cleanType } },
+          { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
+        );
+        await logAuditEvent(req.user.id, 'CREATE_LEAVE_POLICY', 'LEAVE_POLICY', doc._id.toString(), `Created leave policy ${cleanType}`);
       }
 
       return res.json({ success: true, message: 'Leave policy saved successfully.' });
@@ -90,54 +170,62 @@ export const leaveController = {
 
   /**
    * Get employee leave balances for a year
-   * RBAC: Admin, Pod Lead (within pod), Employee (self)
    */
-  getEmployeeBalances: (req, res) => {
+  getEmployeeBalances: async (req, res) => {
     try {
-      const targetUserId = parseInt(req.params?.userId || req.query?.userId || req.user.id, 10);
+      const targetUserId = req.params?.userId || req.query?.userId || req.user.id;
       const year = parseInt(req.query?.year, 10) || new Date().getFullYear();
 
-      // RBAC scoping
-      if (req.user.role === 'EMPLOYEE' && req.user.id !== targetUserId) {
-        return res.status(403).json({ success: false, message: 'Forbidden. You can only view your own leave balances.' });
+      if (!isValidId(targetUserId)) {
+        return res.status(400).json({ success: false, message: 'Invalid user ID.' });
       }
-      if (req.user.role === 'POD_LEAD') {
-        const podMember = query.get('SELECT id FROM pod_memberships WHERE pod_id = ? AND user_id = ?', [req.user.podId, targetUserId]);
-        if (!podMember && req.user.id !== targetUserId) {
-          return res.status(403).json({ success: false, message: 'Forbidden. Employee is not in your assigned pod.' });
+
+      if (req.user.role === 'EMPLOYEE' && String(req.user.id) !== String(targetUserId)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden. You can only view your own leave balances.'
+        });
+      }
+
+      if (req.user.role === 'POD_LEAD' && String(req.user.id) !== String(targetUserId)) {
+        const member = await PodMembership.exists({ podId: req.user.podId, userId: targetUserId });
+        if (!member) {
+          return res.status(403).json({
+            success: false,
+            message: 'Forbidden. Employee is not in your assigned pod.'
+          });
         }
       }
 
-      const employee = query.get('SELECT id, name, employee_id FROM users WHERE id = ?', [targetUserId]);
+      const employee = await User.findById(targetUserId).select('name employeeId').lean();
       if (!employee) {
         return res.status(404).json({ success: false, message: 'Employee not found.' });
       }
 
-      const balances = query.all(`
-        SELECT 
-          elb.id,
-          elb.user_id,
-          elb.leave_type,
-          lp.name as policy_name,
-          lp.is_paid,
-          elb.year,
-          elb.allocated_days,
-          elb.used_days,
-          elb.pending_days,
-          elb.remaining_days,
-          elb.updated_at
-        FROM employee_leave_balances elb
-        LEFT JOIN leave_policies lp ON lp.leave_type = elb.leave_type
-        WHERE elb.user_id = ? AND elb.year = ?
-        ORDER BY elb.leave_type ASC
-      `, [targetUserId, year]).map(b => ({
-        ...b,
-        is_paid: Boolean(b.is_paid)
+      const docs = await EmployeeLeaveBalance.find({ userId: targetUserId, year }).lean();
+      const policies = await LeavePolicy.find({}).lean();
+      const policyMap = new Map(policies.map((p) => [p.leaveType, p]));
+
+      const balances = docs.map((b) => ({
+        id: b._id.toString(),
+        user_id: b.userId.toString(),
+        leave_type: b.leaveType,
+        name: policyMap.get(b.leaveType)?.name || b.leaveType,
+        year: b.year,
+        allocated_days: b.allocatedDays,
+        used_days: b.usedDays,
+        pending_days: b.pendingDays,
+        remaining_days: b.remainingDays,
+        updated_at: b.updatedAt
       }));
 
       return res.json({
         success: true,
-        employee,
+        employee: {
+          id: employee._id.toString(),
+          name: employee.name,
+          employee_id: employee.employeeId || null
+        },
         year,
         balances
       });
@@ -148,242 +236,149 @@ export const leaveController = {
   },
 
   /**
-   * Get leave requests list with filters and RBAC
+   * List leave requests with optional filters & RBAC scoping
    */
-  getLeaveRequests: (req, res) => {
+  getLeaveRequests: async (req, res) => {
     try {
-      const {
-        status,
-        leave_type,
-        userId,
-        podId,
-        start_date,
-        end_date
-      } = req.query;
+      const { status, userId, podId, leaveType } = req.query;
+      const filter = {};
 
-      let whereConditions = [];
-      let params = [];
+      if (status && status !== 'ALL' && LEAVE_STATUSES.includes(status.toUpperCase())) {
+        filter.status = status.toUpperCase();
+      }
+      if (leaveType && leaveType !== 'ALL') {
+        filter.leaveType = leaveType.toUpperCase();
+      }
 
-      // RBAC Enforcements
       if (req.user.role === 'EMPLOYEE') {
-        whereConditions.push('lr.user_id = ?');
-        params.push(req.user.id);
+        filter.userId = req.user.id;
       } else if (req.user.role === 'POD_LEAD') {
-        // Can view pod members + self
-        whereConditions.push(`(
-          lr.user_id = ? OR 
-          lr.user_id IN (SELECT user_id FROM pod_memberships WHERE pod_id = ?)
-        )`);
-        params.push(req.user.id, req.user.podId);
-      } else if (req.user.role === 'ADMIN') {
-        if (userId) {
-          whereConditions.push('lr.user_id = ?');
-          params.push(parseInt(userId, 10));
+        const podMemberIds = req.user.podId
+          ? await PodMembership.distinct('userId', { podId: req.user.podId })
+          : [];
+        const allowed = [...podMemberIds.map(String), String(req.user.id)];
+        if (userId && isValidId(userId)) {
+          if (!allowed.includes(String(userId))) {
+            return res.status(403).json({ success: false, message: 'Forbidden. Employee is not in your pod.' });
+          }
+          filter.userId = userId;
+        } else {
+          filter.userId = { $in: allowed };
         }
-        if (podId) {
-          whereConditions.push('lr.user_id IN (SELECT user_id FROM pod_memberships WHERE pod_id = ?)');
-          params.push(parseInt(podId, 10));
+      } else {
+        if (userId && isValidId(userId)) {
+          filter.userId = userId;
+        } else if (podId && isValidId(podId)) {
+          const podMemberIds = await PodMembership.distinct('userId', { podId });
+          filter.userId = { $in: podMemberIds };
         }
       }
 
-      if (status) {
-        whereConditions.push('lr.status = ?');
-        params.push(status.toUpperCase());
-      }
+      const docs = await LeaveRequest.find(filter)
+        .populate('userId', 'name email employeeId')
+        .sort({ createdAt: -1 })
+        .lean();
 
-      if (leave_type) {
-        whereConditions.push('lr.leave_type = ?');
-        params.push(leave_type.toUpperCase());
-      }
+      const uids = docs.filter((d) => d.userId).map((d) => d.userId._id);
+      const memberships = uids.length
+        ? await PodMembership.find({ userId: { $in: uids } }).populate('podId', 'name').lean()
+        : [];
+      const membershipMap = new Map(memberships.map((m) => [m.userId.toString(), m]));
 
-      if (start_date) {
-        whereConditions.push('lr.end_date >= ?');
-        params.push(start_date);
-      }
-
-      if (end_date) {
-        whereConditions.push('lr.start_date <= ?');
-        params.push(end_date);
-      }
-
-      const whereClause = whereConditions.length > 0 ? `WHERE ${whereConditions.join(' AND ')}` : '';
-
-      const leaves = query.all(`
-        SELECT 
-          lr.id,
-          lr.user_id,
-          u.name as employee_name,
-          u.employee_id,
-          p.id as pod_id,
-          p.name as pod_name,
-          lr.leave_type,
-          lp.name as leave_type_name,
-          lp.is_paid,
-          lr.start_date,
-          lr.end_date,
-          lr.duration_days,
-          lr.is_half_day,
-          lr.half_day_period,
-          lr.reason,
-          lr.status,
-          lr.approver_id,
-          approver.name as approver_name,
-          lr.approval_comments,
-          lr.reviewed_at,
-          lr.cancelled_at,
-          lr.created_at
-        FROM leave_requests lr
-        JOIN users u ON u.id = lr.user_id
-        LEFT JOIN pod_memberships pm ON pm.user_id = u.id
-        LEFT JOIN pods p ON p.id = pm.pod_id
-        LEFT JOIN leave_policies lp ON lp.leave_type = lr.leave_type
-        LEFT JOIN users approver ON approver.id = lr.approver_id
-        ${whereClause}
-        ORDER BY lr.created_at DESC
-      `, params).map(l => ({
-        ...l,
-        is_paid: Boolean(l.is_paid),
-        is_half_day: Boolean(l.is_half_day)
-      }));
-
-      return res.json({ success: true, leaves });
+      const leaves = docs.map((d) => serializeLeave(d, membershipMap));
+      return res.json({ success: true, count: leaves.length, leaves });
     } catch (error) {
       console.error('[leaveController.getLeaveRequests Error]', error);
-      return res.status(500).json({ success: false, message: 'Failed to fetch leave requests.' });
+      return res.status(500).json({ success: false, message: 'Failed to retrieve leave requests.' });
     }
   },
 
   /**
-   * Apply for leave
-   * Any authenticated user for themselves (or Admin on behalf of employee)
+   * Apply for a new leave request
    */
-  applyLeave: (req, res) => {
+  applyLeave: async (req, res) => {
     try {
-      const targetUserId = (req.body.userId && req.user.role === 'ADMIN') ? parseInt(req.body.userId, 10) : req.user.id;
-      const leave_type = (req.body.leave_type || req.body.leaveType || '').toUpperCase();
-      const start_date = req.body.start_date || req.body.startDate;
-      const end_date = req.body.end_date || req.body.endDate;
-      const is_half_day = req.body.is_half_day || req.body.isHalfDay || false;
-      const half_day_period = req.body.half_day_period || req.body.halfDayPeriod || null;
-      const reason = req.body.reason || '';
+      const targetUserId =
+        req.user.role === 'ADMIN' && req.body.userId && isValidId(req.body.userId)
+          ? String(req.body.userId)
+          : req.user.id;
 
-      if (!leave_type || !start_date || !end_date) {
-        return res.status(400).json({ success: false, message: 'Leave type, start date, and end date are required.' });
-      }
+      const leaveType = (req.body.leaveType || req.body.leave_type || 'CASUAL').toUpperCase();
+      const startDate = (req.body.startDate || req.body.start_date || '').slice(0, 10);
+      const endDate = (req.body.endDate || req.body.end_date || startDate).slice(0, 10);
+      const isHalfDay = Boolean(req.body.isHalfDay ?? req.body.is_half_day);
+      const halfDayPeriod = isHalfDay ? (req.body.halfDayPeriod || req.body.half_day_period || 'FIRST_HALF') : null;
+      const reason = (req.body.reason || '').trim();
 
-      if (new Date(start_date) > new Date(end_date)) {
-        return res.status(400).json({ success: false, message: 'Start date cannot be after end date.' });
-      }
-
-      if (is_half_day && start_date !== end_date) {
-        return res.status(400).json({ success: false, message: 'Half-day leave must start and end on the exact same date.' });
-      }
-
-      if (is_half_day && !['FIRST_HALF', 'SECOND_HALF'].includes(half_day_period)) {
-        return res.status(400).json({ success: false, message: 'Please select a half-day period: FIRST_HALF or SECOND_HALF.' });
-      }
-
-      const user = query.get('SELECT id, name, is_active FROM users WHERE id = ?', [targetUserId]);
-      if (!user) {
-        return res.status(404).json({ success: false, message: 'Employee not found.' });
-      }
-      if (!user.is_active) {
-        return res.status(400).json({ success: false, message: 'Cannot apply leave for an inactive employee.' });
-      }
-
-      // Check policy
-      const policy = query.get('SELECT * FROM leave_policies WHERE leave_type = ?', [leave_type.toUpperCase()]);
-      if (!policy) {
-        return res.status(400).json({ success: false, message: `Invalid leave type: ${leave_type}` });
-      }
-
-      const duration = calculateDays(start_date, end_date, is_half_day);
-      const leaveYear = new Date(start_date).getFullYear();
-
-      // Check Overlapping leaves (PENDING or APPROVED)
-      const overlap = query.get(`
-        SELECT id, start_date, end_date, status, leave_type
-        FROM leave_requests
-        WHERE user_id = ?
-          AND status IN ('PENDING', 'APPROVED')
-          AND start_date <= ?
-          AND end_date >= ?
-      `, [targetUserId, end_date, start_date]);
-
-      if (overlap) {
+      if (!startDate || !endDate || !reason) {
         return res.status(400).json({
           success: false,
-          message: `Cannot apply leave: You already have a ${overlap.status} ${overlap.leave_type} request overlapping (${overlap.start_date} to ${overlap.end_date}).`
+          message: 'startDate, endDate, and reason are required.'
         });
       }
 
-      // Check balance if paid leave policy
-      if (policy.is_paid && leave_type.toUpperCase() !== 'UNPAID') {
-        let balance = query.get(`
-          SELECT * FROM employee_leave_balances
-          WHERE user_id = ? AND leave_type = ? AND year = ?
-        `, [targetUserId, leave_type.toUpperCase(), leaveYear]);
-
-        // If no record exists for current year, initialize it
-        if (!balance) {
-          query.run(`
-            INSERT INTO employee_leave_balances (user_id, leave_type, year, allocated_days, used_days, pending_days, remaining_days)
-            VALUES (?, ?, ?, ?, 0, 0, ?)
-          `, [targetUserId, leave_type.toUpperCase(), leaveYear, policy.annual_allowance, policy.annual_allowance]);
-
-          balance = query.get(`
-            SELECT * FROM employee_leave_balances
-            WHERE user_id = ? AND leave_type = ? AND year = ?
-          `, [targetUserId, leave_type.toUpperCase(), leaveYear]);
-        }
-
-        if (balance.remaining_days < duration) {
-          return res.status(400).json({
-            success: false,
-            message: `Insufficient leave balance for ${policy.name}. Remaining: ${balance.remaining_days} days, Requested: ${duration} days.`
-          });
-        }
-
-        // Increment pending days
-        query.run(`
-          UPDATE employee_leave_balances
-          SET pending_days = pending_days + ?, updated_at = CURRENT_TIMESTAMP
-          WHERE id = ?
-        `, [duration, balance.id]);
+      if (endDate < startDate) {
+        return res.status(400).json({
+          success: false,
+          message: 'End date cannot precede start date.'
+        });
       }
 
-      // Insert leave request
-      const result = query.run(`
-        INSERT INTO leave_requests (
-          user_id, leave_type, start_date, end_date, duration_days,
-          is_half_day, half_day_period, reason, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')
-      `, [
-        targetUserId,
-        leave_type.toUpperCase(),
-        start_date,
-        end_date,
-        duration,
-        is_half_day ? 1 : 0,
-        is_half_day ? half_day_period : null,
-        reason ? reason.trim() : ''
-      ]);
+      const durationDays = calculateDays(startDate, endDate, isHalfDay);
+      const podLeadRecommendation =
+        req.user.role === 'POD_LEAD' && ['APPROVE', 'REJECT'].includes(req.body.podLeadRecommendation)
+          ? req.body.podLeadRecommendation
+          : null;
 
-      const inserted = query.get('SELECT * FROM leave_requests WHERE id = ?', [result.lastInsertRowid]);
+      const created = await LeaveRequest.create({
+        userId: targetUserId,
+        leaveType,
+        startDate,
+        endDate,
+        durationDays,
+        isHalfDay,
+        halfDayPeriod,
+        reason,
+        status: 'PENDING',
+        podLeadRecommendation
+      });
 
-      logAuditEvent(
+      // Increment pending days in balance (best effort)
+      try {
+        const year = parseInt(startDate.slice(0, 4), 10) || new Date().getFullYear();
+        const bal = await ensureBalanceDoc(targetUserId, leaveType, year);
+        bal.pendingDays += durationDays;
+        bal.remainingDays = Math.max(0, bal.allocatedDays - bal.usedDays - bal.pendingDays);
+        await bal.save();
+      } catch {
+        // Non-blocking
+      }
+
+      await logAuditEvent(
         req.user.id,
         'APPLY_LEAVE',
-        `Applied for ${duration} days of ${leave_type} (${start_date} to ${end_date}) for ${user.name}`
+        'LEAVE',
+        created._id.toString(),
+        `Leave request submitted (${leaveType}, ${startDate} to ${endDate}, ${durationDays} day(s))`
       );
+
+      await notificationService.createNotification({
+        role: 'ADMIN',
+        type: 'LEAVE_SUBMITTED',
+        title: 'New Leave Request',
+        message: `${req.user.name} requested ${durationDays} day(s) of ${leaveType} leave (${startDate} – ${endDate}).`,
+        link: '/admin?tab=leaves',
+        metadata: { leaveId: created._id.toString() }
+      });
+
+      const populated = await LeaveRequest.findById(created._id)
+        .populate('userId', 'name email employeeId')
+        .lean();
 
       return res.status(201).json({
         success: true,
         message: 'Leave request submitted successfully.',
-        leave: {
-          ...inserted,
-          is_half_day: Boolean(inserted.is_half_day)
-        }
+        leave: serializeLeave(populated)
       });
     } catch (error) {
       console.error('[leaveController.applyLeave Error]', error);
@@ -392,71 +387,66 @@ export const leaveController = {
   },
 
   /**
-   * Cancel Leave Request
-   * Employee can cancel their own PENDING request.
-   * Admin can cancel PENDING or APPROVED requests (restores balances).
+   * Cancel a leave request
    */
-  cancelLeave: (req, res) => {
+  cancelLeave: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      const leave = query.get('SELECT * FROM leave_requests WHERE id = ?', [id]);
+      const { id } = req.params;
+      if (!isValidId(id)) {
+        return res.status(400).json({ success: false, message: 'Invalid leave request ID.' });
+      }
 
+      const leave = await LeaveRequest.findById(id);
       if (!leave) {
         return res.status(404).json({ success: false, message: 'Leave request not found.' });
       }
 
+      if (req.user.role !== 'ADMIN' && String(leave.userId) !== String(req.user.id)) {
+        return res.status(403).json({ success: false, message: 'Forbidden. You can only cancel your own leave requests.' });
+      }
+
       if (['CANCELLED', 'REJECTED'].includes(leave.status)) {
-        return res.status(400).json({ success: false, message: `Cannot cancel a leave that is already ${leave.status}.` });
+        return res.status(400).json({ success: false, message: `Leave request is already ${leave.status}.` });
       }
 
-      // Check RBAC permissions
-      const isOwner = req.user.id === leave.user_id;
-      const isAdmin = req.user.role === 'ADMIN';
+      const previousStatus = leave.status;
+      leave.status = 'CANCELLED';
+      leave.cancelledAt = new Date();
+      await leave.save();
 
-      if (!isOwner && !isAdmin) {
-        return res.status(403).json({ success: false, message: 'Forbidden. You do not have permission to cancel this leave.' });
+      // Restore balance
+      try {
+        const year = parseInt(leave.startDate.slice(0, 4), 10) || new Date().getFullYear();
+        const bal = await ensureBalanceDoc(leave.userId, leave.leaveType, year);
+        if (previousStatus === 'APPROVED') {
+          bal.usedDays = Math.max(0, bal.usedDays - leave.durationDays);
+        } else {
+          bal.pendingDays = Math.max(0, bal.pendingDays - leave.durationDays);
+        }
+        bal.remainingDays = Math.max(0, bal.allocatedDays - bal.usedDays - bal.pendingDays);
+        await bal.save();
+      } catch {
+        // Non-blocking
       }
 
-      // Employees cannot cancel already APPROVED leaves directly (requires Admin)
-      if (leave.status === 'APPROVED' && !isAdmin) {
-        return res.status(403).json({
-          success: false,
-          message: 'Approved leaves can only be cancelled by an Administrator to ensure roster integrity.'
-        });
-      }
+      await logAuditEvent(
+        req.user.id,
+        'CANCEL_LEAVE',
+        'LEAVE',
+        id,
+        `Cancelled leave request #${id} (${leave.leaveType}, ${leave.startDate} to ${leave.endDate})`,
+        previousStatus,
+        'CANCELLED'
+      );
 
-      const leaveYear = new Date(leave.start_date).getFullYear();
-
-      // Balance adjustment based on prior status
-      if (leave.status === 'PENDING') {
-        // Decrement pending_days
-        query.run(`
-          UPDATE employee_leave_balances
-          SET pending_days = MAX(0, pending_days - ?), updated_at = CURRENT_TIMESTAMP
-          WHERE user_id = ? AND leave_type = ? AND year = ?
-        `, [leave.duration_days, leave.user_id, leave.leave_type, leaveYear]);
-      } else if (leave.status === 'APPROVED') {
-        // Restores remaining_days, decrements used_days
-        query.run(`
-          UPDATE employee_leave_balances
-          SET used_days = MAX(0, used_days - ?),
-              remaining_days = remaining_days + ?,
-              updated_at = CURRENT_TIMESTAMP
-          WHERE user_id = ? AND leave_type = ? AND year = ?
-        `, [leave.duration_days, leave.duration_days, leave.user_id, leave.leave_type, leaveYear]);
-      }
-
-      query.run(`
-        UPDATE leave_requests
-        SET status = 'CANCELLED', cancelled_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `, [id]);
-
-      logAuditEvent(req.user.id, 'CANCEL_LEAVE', `Cancelled leave request #${id} (${leave.status} -> CANCELLED)`);
+      const populated = await LeaveRequest.findById(id)
+        .populate('userId', 'name email employeeId')
+        .lean();
 
       return res.json({
         success: true,
-        message: 'Leave request cancelled successfully.'
+        message: 'Leave request cancelled successfully.',
+        leave: serializeLeave(populated)
       });
     } catch (error) {
       console.error('[leaveController.cancelLeave Error]', error);
@@ -465,85 +455,75 @@ export const leaveController = {
   },
 
   /**
-   * Approve Leave Request
-   * RBAC: Admin (organization-wide) or Pod Lead (only for members in their assigned pod).
-   * Strict Prohibition: Cannot approve own leave!
+   * Approve a leave request (Admin or Pod Lead)
    */
-  approveLeave: (req, res) => {
+  approveLeave: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      const { comments = '' } = req.body;
+      const { id } = req.params;
+      if (!isValidId(id)) {
+        return res.status(400).json({ success: false, message: 'Invalid leave request ID.' });
+      }
 
-      const leave = query.get('SELECT * FROM leave_requests WHERE id = ?', [id]);
+      const leave = await LeaveRequest.findById(id);
       if (!leave) {
         return res.status(404).json({ success: false, message: 'Leave request not found.' });
       }
 
-      if (!['PENDING', 'RECOMMENDED'].includes(leave.status)) {
-        return res.status(400).json({ success: false, message: `Only PENDING or RECOMMENDED leave requests can be approved. Current status: ${leave.status}` });
+      if (leave.status === 'APPROVED') {
+        return res.status(400).json({ success: false, message: 'Leave request is already approved.' });
       }
 
-      // Prohibition of self-approval
-      if (req.user.id === leave.user_id) {
-        return res.status(403).json({ success: false, message: 'Forbidden. You cannot approve your own leave request.' });
+      const previousStatus = leave.status;
+      const comments = req.body.comments || req.body.approvalComments || leave.podLeadRecommendation || null;
+
+      leave.status = 'APPROVED';
+      leave.approverId = req.user.id;
+      leave.reviewedBy = req.user.id;
+      leave.approvalComments = comments;
+      leave.reviewNotes = comments;
+      leave.reviewedAt = new Date();
+      await leave.save();
+
+      // Update balance
+      try {
+        const year = parseInt(leave.startDate.slice(0, 4), 10) || new Date().getFullYear();
+        const bal = await ensureBalanceDoc(leave.userId, leave.leaveType, year);
+        bal.pendingDays = Math.max(0, bal.pendingDays - leave.durationDays);
+        bal.usedDays += leave.durationDays;
+        bal.remainingDays = Math.max(0, bal.allocatedDays - bal.usedDays - bal.pendingDays);
+        await bal.save();
+      } catch {
+        // Non-blocking
       }
 
-      // Pod Lead authorization check
-      if (req.user.role === 'POD_LEAD') {
-        const podMember = query.get('SELECT id FROM pod_memberships WHERE pod_id = ? AND user_id = ?', [req.user.podId, leave.user_id]);
-        if (!podMember) {
-          return res.status(403).json({ success: false, message: 'Forbidden. You can only approve leave requests for employees in your assigned pod.' });
-        }
-      } else if (req.user.role !== 'ADMIN') {
-        return res.status(403).json({ success: false, message: 'Forbidden. Insufficient permissions to approve leave.' });
-      }
-
-      const leaveYear = new Date(leave.start_date).getFullYear();
-
-      // Update balances: transfer from pending to used, reduce remaining
-      query.run(`
-        UPDATE employee_leave_balances
-        SET pending_days = MAX(0, pending_days - ?),
-            used_days = used_days + ?,
-            remaining_days = remaining_days - ?,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE user_id = ? AND leave_type = ? AND year = ?
-      `, [leave.duration_days, leave.duration_days, leave.duration_days, leave.user_id, leave.leave_type, leaveYear]);
-
-      query.run(`
-        UPDATE leave_requests
-        SET status = 'APPROVED',
-            approver_id = ?,
-            approval_comments = ?,
-            reviewed_by = ?,
-            review_notes = ?,
-            reviewed_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `, [req.user.id, comments.trim(), req.user.id, comments.trim(), id]);
-
-      logAuditEvent(
+      await logAuditEvent(
         req.user.id,
         'APPROVE_LEAVE',
-        'LEAVE_REQUEST',
+        'LEAVE',
         id,
-        `Approved ${leave.duration_days} days ${leave.leave_type} leave request #${id} for user #${leave.user_id}`,
-        'PENDING',
+        `Approved leave request #${id} (${leave.leaveType}, ${leave.startDate} to ${leave.endDate})`,
+        previousStatus,
         'APPROVED',
-        comments || 'Approved by supervisor'
+        comments
       );
 
-      notificationService.createNotification({
-        userId: leave.user_id,
-        type: 'LEAVE_STATUS_CHANGED',
+      await notificationService.createNotification({
+        userId: leave.userId,
+        type: 'LEAVE_APPROVED',
         title: 'Leave Request Approved',
-        message: `Your ${leave.leave_type} leave request (${leave.start_date} to ${leave.end_date}) was approved.`,
+        message: `Your ${leave.leaveType} leave (${leave.startDate} – ${leave.endDate}) has been approved.`,
         link: '/employee?tab=leaves',
-        metadata: { leaveId: id, status: 'APPROVED' }
+        metadata: { leaveId: id }
       });
+
+      const populated = await LeaveRequest.findById(id)
+        .populate('userId', 'name email employeeId')
+        .lean();
 
       return res.json({
         success: true,
-        message: 'Leave request approved successfully.'
+        message: 'Leave request approved successfully.',
+        leave: serializeLeave(populated)
       });
     } catch (error) {
       console.error('[leaveController.approveLeave Error]', error);
@@ -552,83 +532,78 @@ export const leaveController = {
   },
 
   /**
-   * Reject Leave Request
-   * RBAC: Admin (organization-wide) or Pod Lead (members in assigned pod).
-   * Strict Prohibition: Cannot reject own leave as an approver.
+   * Reject a leave request (Admin or Pod Lead)
    */
-  rejectLeave: (req, res) => {
+  rejectLeave: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      const { comments = 'Request rejected.' } = req.body;
+      const { id } = req.params;
+      if (!isValidId(id)) {
+        return res.status(400).json({ success: false, message: 'Invalid leave request ID.' });
+      }
 
-      const leave = query.get('SELECT * FROM leave_requests WHERE id = ?', [id]);
+      const leave = await LeaveRequest.findById(id);
       if (!leave) {
         return res.status(404).json({ success: false, message: 'Leave request not found.' });
       }
 
-      if (!['PENDING', 'RECOMMENDED'].includes(leave.status)) {
-        return res.status(400).json({ success: false, message: `Only PENDING or RECOMMENDED leave requests can be rejected. Current status: ${leave.status}` });
+      if (leave.status === 'REJECTED') {
+        return res.status(400).json({ success: false, message: 'Leave request is already rejected.' });
       }
 
-      // Prohibition of self-approval / self-rejection as approver
-      if (req.user.id === leave.user_id) {
-        return res.status(403).json({ success: false, message: 'Forbidden. You cannot review your own leave request.' });
-      }
+      const previousStatus = leave.status;
+      const comments = req.body.comments || req.body.approvalComments || req.body.reason || null;
 
-      // Pod Lead authorization check
-      if (req.user.role === 'POD_LEAD') {
-        const podMember = query.get('SELECT id FROM pod_memberships WHERE pod_id = ? AND user_id = ?', [req.user.podId, leave.user_id]);
-        if (!podMember) {
-          return res.status(403).json({ success: false, message: 'Forbidden. You can only review leave requests for employees in your assigned pod.' });
+      leave.status = 'REJECTED';
+      leave.approverId = req.user.id;
+      leave.reviewedBy = req.user.id;
+      leave.approvalComments = comments;
+      leave.reviewNotes = comments;
+      leave.reviewedAt = new Date();
+      await leave.save();
+
+      // Release pending balance
+      try {
+        const year = parseInt(leave.startDate.slice(0, 4), 10) || new Date().getFullYear();
+        const bal = await ensureBalanceDoc(leave.userId, leave.leaveType, year);
+        if (previousStatus === 'APPROVED') {
+          bal.usedDays = Math.max(0, bal.usedDays - leave.durationDays);
+        } else {
+          bal.pendingDays = Math.max(0, bal.pendingDays - leave.durationDays);
         }
-      } else if (req.user.role !== 'ADMIN') {
-        return res.status(403).json({ success: false, message: 'Forbidden. Insufficient permissions to reject leave.' });
+        bal.remainingDays = Math.max(0, bal.allocatedDays - bal.usedDays - bal.pendingDays);
+        await bal.save();
+      } catch {
+        // Non-blocking
       }
 
-      const leaveYear = new Date(leave.start_date).getFullYear();
-
-      // Restore pending days
-      query.run(`
-        UPDATE employee_leave_balances
-        SET pending_days = MAX(0, pending_days - ?),
-            updated_at = CURRENT_TIMESTAMP
-        WHERE user_id = ? AND leave_type = ? AND year = ?
-      `, [leave.duration_days, leave.user_id, leave.leave_type, leaveYear]);
-
-      query.run(`
-        UPDATE leave_requests
-        SET status = 'REJECTED',
-            approver_id = ?,
-            approval_comments = ?,
-            reviewed_by = ?,
-            review_notes = ?,
-            reviewed_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `, [req.user.id, comments.trim(), req.user.id, comments.trim(), id]);
-
-      logAuditEvent(
+      await logAuditEvent(
         req.user.id,
         'REJECT_LEAVE',
-        'LEAVE_REQUEST',
+        'LEAVE',
         id,
-        `Rejected leave request #${id} for user #${leave.user_id}. Reason: ${comments}`,
-        'PENDING',
+        `Rejected leave request #${id} (${leave.leaveType}, ${leave.startDate} to ${leave.endDate})`,
+        previousStatus,
         'REJECTED',
         comments
       );
 
-      notificationService.createNotification({
-        userId: leave.user_id,
-        type: 'LEAVE_STATUS_CHANGED',
+      await notificationService.createNotification({
+        userId: leave.userId,
+        type: 'LEAVE_REJECTED',
         title: 'Leave Request Rejected',
-        message: `Your ${leave.leave_type} leave request (${leave.start_date} to ${leave.end_date}) was rejected. Reason: ${comments}`,
+        message: `Your ${leave.leaveType} leave (${leave.startDate} – ${leave.endDate}) was rejected.${comments ? ` Note: ${comments}` : ''}`,
         link: '/employee?tab=leaves',
-        metadata: { leaveId: id, status: 'REJECTED' }
+        metadata: { leaveId: id }
       });
+
+      const populated = await LeaveRequest.findById(id)
+        .populate('userId', 'name email employeeId')
+        .lean();
 
       return res.json({
         success: true,
-        message: 'Leave request rejected.'
+        message: 'Leave request rejected successfully.',
+        leave: serializeLeave(populated)
       });
     } catch (error) {
       console.error('[leaveController.rejectLeave Error]', error);
@@ -636,4 +611,3 @@ export const leaveController = {
     }
   }
 };
-

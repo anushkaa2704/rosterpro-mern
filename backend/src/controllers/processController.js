@@ -1,59 +1,54 @@
-import { query } from '../database/db.js';
+import mongoose from 'mongoose';
+import {
+  Brand,
+  Process,
+  BrandProcess,
+  OperatingSchedule,
+  EmployeeAssignment,
+  DAY_NAMES
+} from '../models/index.js';
 import { logAuditEvent } from '../middleware/rbac.js';
 
-export const processController = {
-  /**
-   * Get Master Process Catalog
-   */
-  getProcesses: (req, res) => {
-    try {
-      const processes = query.all(`
-        SELECT 
-          p.id,
-          p.name,
-          p.code,
-          p.description,
-          p.status,
-          p.created_at,
-          (
-            SELECT COUNT(*) 
-            FROM brand_processes bp 
-            WHERE bp.process_id = p.id AND bp.status = 'ACTIVE'
-          ) AS brand_count
-        FROM processes p
-        ORDER BY p.name ASC
-      `);
+function isValidId(val) {
+  return Boolean(val) && mongoose.Types.ObjectId.isValid(String(val));
+}
 
-      return res.json({
-        success: true,
-        processes
-      });
+export const processController = {
+  getProcesses: async (req, res) => {
+    try {
+      const [docs, counts] = await Promise.all([
+        Process.find({}).sort({ name: 1 }).lean(),
+        BrandProcess.aggregate([
+          { $match: { status: 'ACTIVE' } },
+          { $group: { _id: '$processId', count: { $sum: 1 } } }
+        ])
+      ]);
+      const countMap = new Map(counts.map((c) => [c._id.toString(), c.count]));
+      const processes = docs.map((p) => ({
+        id: p._id.toString(),
+        name: p.name,
+        code: p.code,
+        description: p.description || '',
+        priority: p.priority,
+        status: p.status,
+        created_at: p.createdAt,
+        brand_count: countMap.get(p._id.toString()) || 0
+      }));
+      return res.json({ success: true, processes });
     } catch (error) {
       console.error('[processController.getProcesses Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to retrieve processes catalog.' });
     }
   },
 
-  /**
-   * Create New Process in Master Catalog
-   * Admin only
-   */
-  createCatalogProcess: (req, res) => {
+  createCatalogProcess: async (req, res) => {
     try {
       const { name, code, description = '' } = req.body;
-
-      if (!name || !name.trim()) {
-        return res.status(400).json({ success: false, message: 'Process name is required.' });
-      }
-
-      if (!code || !code.trim()) {
-        return res.status(400).json({ success: false, message: 'Process code is required.' });
-      }
+      if (!name?.trim()) return res.status(400).json({ success: false, message: 'Process name is required.' });
+      if (!code?.trim()) return res.status(400).json({ success: false, message: 'Process code is required.' });
 
       const cleanCode = code.trim().toUpperCase();
-      const cleanName = name.trim();
-
-      const existing = query.get('SELECT id, name FROM processes WHERE UPPER(code) = ?', [cleanCode]);
+      const existing = await Process.findOne({ code: cleanCode }).select('name').lean();
       if (existing) {
         return res.status(400).json({
           success: false,
@@ -61,19 +56,26 @@ export const processController = {
         });
       }
 
-      const result = query.run(`
-        INSERT INTO processes (name, code, description, status)
-        VALUES (?, ?, ?, 'ACTIVE')
-      `, [cleanName, cleanCode, description.trim()]);
+      const created = await Process.create({
+        name: name.trim(),
+        code: cleanCode,
+        description: description.trim(),
+        status: 'ACTIVE'
+      });
 
-      const newProcess = query.get('SELECT * FROM processes WHERE id = ?', [result.lastInsertRowid]);
-
-      logAuditEvent(req.user.id, 'CREATE_PROCESS_CATALOG', `Added '${cleanName}' (${cleanCode}) to process catalog`);
+      await logAuditEvent(req.user.id, 'CREATE_PROCESS', 'PROCESS', created._id.toString(), `Added '${created.name}' (${cleanCode}) to process catalog`);
 
       return res.status(201).json({
         success: true,
-        message: `Process '${cleanName}' added to catalog.`,
-        process: newProcess
+        message: `Process '${created.name}' added to catalog.`,
+        process: {
+          id: created._id.toString(),
+          name: created.name,
+          code: created.code,
+          description: created.description,
+          status: created.status,
+          created_at: created.createdAt
+        }
       });
     } catch (error) {
       console.error('[processController.createCatalogProcess Error]', error);
@@ -81,74 +83,82 @@ export const processController = {
     }
   },
 
-  /**
-   * Get Configured Processes for a Given Brand
-   * Accessible by Admin, Pod Lead (pod-related), Employee (assigned)
-   */
-  getBrandProcesses: (req, res) => {
+  getBrandProcesses: async (req, res) => {
     try {
-      const brandId = parseInt(req.params.brandId, 10);
-      if (!brandId) {
+      const { brandId } = req.params;
+      if (!isValidId(brandId)) {
         return res.status(400).json({ success: false, message: 'Invalid brand ID specified.' });
       }
 
-      const brand = query.get('SELECT id, name, code, status FROM brands WHERE id = ?', [brandId]);
-      if (!brand) {
-        return res.status(404).json({ success: false, message: 'Brand not found.' });
-      }
+      const brandDoc = await Brand.findById(brandId).select('name code status').lean();
+      if (!brandDoc) return res.status(404).json({ success: false, message: 'Brand not found.' });
 
-      // Check RBAC for Employee
       if (req.user.role === 'EMPLOYEE') {
-        const assigned = query.get(`
-          SELECT id FROM employee_assignments 
-          WHERE user_id = ? AND brand_id = ? AND status = 'ACTIVE'
-        `, [req.user.id, brandId]);
+        const assigned = await EmployeeAssignment.exists({
+          userId: req.user.id,
+          brandId,
+          status: 'ACTIVE'
+        });
         if (!assigned) {
-          return res.status(403).json({ success: false, message: 'You do not have access to view processes for this brand.' });
+          return res.status(403).json({
+            success: false,
+            message: 'You do not have access to view processes for this brand.'
+          });
         }
       }
 
-      const processes = query.all(`
-        SELECT 
-          bp.id AS brand_process_id,
-          bp.id AS id,
-          bp.brand_id,
-          b.name AS brand_name,
-          b.code AS brand_code,
-          p.id AS process_id,
-          p.name AS process_name,
-          p.code AS process_code,
-          p.description AS process_description,
-          bp.status,
-          bp.operating_hours,
-          bp.min_staffing,
-          bp.target_staffing,
-          bp.max_staffing,
-          bp.continuous_coverage,
-          bp.calendar_type,
-          bp.notes,
-          bp.created_at,
-          bp.updated_at,
-          (
-            SELECT COUNT(*) 
-            FROM operating_schedules os 
-            WHERE os.brand_process_id = bp.id AND os.is_open = 1
-          ) AS open_days_count,
-          (
-            SELECT COUNT(DISTINCT ea.user_id) 
-            FROM employee_assignments ea 
-            WHERE ea.brand_id = bp.brand_id AND ea.process_id = bp.process_id AND ea.status = 'ACTIVE'
-          ) AS assigned_employee_count
-        FROM brand_processes bp
-        JOIN brands b ON bp.brand_id = b.id
-        JOIN processes p ON bp.process_id = p.id
-        WHERE bp.brand_id = ?
-        ORDER BY p.name ASC
-      `, [brandId]);
+      const bpDocs = await BrandProcess.find({ brandId }).populate('processId').lean();
+      const bpIds = bpDocs.map((bp) => bp._id);
+
+      const [openDaysAgg, staffDocs] = await Promise.all([
+        bpIds.length
+          ? OperatingSchedule.aggregate([
+              { $match: { brandProcessId: { $in: bpIds }, isOpen: true } },
+              { $group: { _id: '$brandProcessId', count: { $sum: 1 } } }
+            ])
+          : [],
+        EmployeeAssignment.find({ brandId, status: 'ACTIVE' }).select('processId userId').lean()
+      ]);
+
+      const openDaysMap = new Map(openDaysAgg.map((r) => [r._id.toString(), r.count]));
+      const staffByProc = new Map();
+      for (const s of staffDocs) {
+        const pKey = s.processId.toString();
+        const set = staffByProc.get(pKey) || new Set();
+        set.add(s.userId.toString());
+        staffByProc.set(pKey, set);
+      }
+
+      const processes = bpDocs
+        .filter((bp) => bp.processId)
+        .map((bp) => ({
+          brand_process_id: bp._id.toString(),
+          id: bp._id.toString(),
+          brand_id: brandId,
+          brand_name: brandDoc.name,
+          brand_code: brandDoc.code,
+          process_id: bp.processId._id.toString(),
+          process_name: bp.processId.name,
+          process_code: bp.processId.code,
+          process_description: bp.processId.description || '',
+          status: bp.status,
+          operating_hours: bp.operatingHours,
+          min_staffing: bp.minStaffing,
+          target_staffing: bp.targetStaffing,
+          max_staffing: bp.maxStaffing,
+          continuous_coverage: bp.continuousCoverage,
+          calendar_type: bp.calendarType,
+          notes: bp.notes || '',
+          created_at: bp.createdAt,
+          updated_at: bp.updatedAt,
+          open_days_count: openDaysMap.get(bp._id.toString()) || 0,
+          assigned_employee_count: staffByProc.get(bp.processId._id.toString())?.size || 0
+        }))
+        .sort((a, b) => a.process_name.localeCompare(b.process_name));
 
       return res.json({
         success: true,
-        brand,
+        brand: { id: brandDoc._id.toString(), name: brandDoc.name, code: brandDoc.code, status: brandDoc.status },
         processes
       });
     } catch (error) {
@@ -157,24 +167,18 @@ export const processController = {
     }
   },
 
-  /**
-   * Add a Process to a Brand
-   * Admin only
-   */
-  addProcessToBrand: (req, res) => {
+  addProcessToBrand: async (req, res) => {
     try {
-      const brandId = parseInt(req.params.brandId, 10);
-      if (!brandId) {
-        return res.status(400).json({ success: false, message: 'Invalid brand ID specified.' });
-      }
+      const { brandId } = req.params;
+      if (!isValidId(brandId)) return res.status(400).json({ success: false, message: 'Invalid brand ID specified.' });
 
-      // 1. Verify Brand exists and is active
-      const brand = query.get('SELECT id, name, code, status FROM brands WHERE id = ?', [brandId]);
-      if (!brand) {
-        return res.status(404).json({ success: false, message: 'Brand not found.' });
-      }
+      const brand = await Brand.findById(brandId).lean();
+      if (!brand) return res.status(404).json({ success: false, message: 'Brand not found.' });
       if (brand.status !== 'ACTIVE') {
-        return res.status(400).json({ success: false, message: `Brand '${brand.name}' is currently INACTIVE. Reactivate it first to configure processes.` });
+        return res.status(400).json({
+          success: false,
+          message: `Brand '${brand.name}' is currently INACTIVE. Reactivate it first to configure processes.`
+        });
       }
 
       const {
@@ -185,139 +189,92 @@ export const processController = {
         min_staffing = 1,
         target_staffing = 2,
         max_staffing = null,
-        continuous_coverage = 0,
+        continuous_coverage = false,
         operating_hours = '09:00 - 18:00',
-        calendar_type = 'CUSTOM_WEEKLY',
+        calendar_type = 'CUSTOM',
         notes = ''
       } = req.body;
 
-      // 2. Resolve or create Process
-      let targetProcessId = processId ? parseInt(processId, 10) : null;
-
-      if (!targetProcessId) {
-        if (!name || !name.trim() || !code || !code.trim()) {
-          return res.status(400).json({
-            success: false,
-            message: 'Please select an existing process from catalog or specify a name and unique code.'
-          });
-        }
+      let targetProcess = null;
+      if (isValidId(processId)) {
+        targetProcess = await Process.findById(processId).lean();
+      } else if (name?.trim() && code?.trim()) {
         const cleanCode = code.trim().toUpperCase();
-        let existingProc = query.get('SELECT id FROM processes WHERE UPPER(code) = ?', [cleanCode]);
-        if (existingProc) {
-          targetProcessId = existingProc.id;
-        } else {
-          const insertProc = query.run(`
-            INSERT INTO processes (name, code, description, status)
-            VALUES (?, ?, ?, 'ACTIVE')
-          `, [name.trim(), cleanCode, description.trim()]);
-          targetProcessId = insertProc.lastInsertRowid;
-        }
-      }
-
-      const proc = query.get('SELECT id, name, code FROM processes WHERE id = ?', [targetProcessId]);
-      if (!proc) {
-        return res.status(404).json({ success: false, message: 'Specified process was not found in catalog.' });
-      }
-
-      // 3. Prevent duplicate process under this brand
-      const duplicate = query.get(`
-        SELECT id, status FROM brand_processes 
-        WHERE brand_id = ? AND process_id = ?
-      `, [brandId, targetProcessId]);
-
-      if (duplicate) {
+        targetProcess = await Process.findOneAndUpdate(
+          { code: cleanCode },
+          { $setOnInsert: { name: name.trim(), code: cleanCode, description: description.trim(), status: 'ACTIVE' } },
+          { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
+        ).lean();
+      } else {
         return res.status(400).json({
           success: false,
-          message: `Process '${proc.name}' (${proc.code}) is already configured under brand '${brand.name}'.`
+          message: 'Please select an existing process from catalog or specify a name and unique code.'
         });
       }
 
-      // 4. Validate Staffing Requirements
+      if (!targetProcess) return res.status(404).json({ success: false, message: 'Specified process was not found.' });
+
+      const duplicate = await BrandProcess.exists({ brandId, processId: targetProcess._id });
+      if (duplicate) {
+        return res.status(400).json({
+          success: false,
+          message: `Process '${targetProcess.name}' (${targetProcess.code}) is already configured under brand '${brand.name}'.`
+        });
+      }
+
       const minStaff = parseInt(min_staffing, 10);
       const targetStaff = parseInt(target_staffing, 10);
       const maxStaff = max_staffing !== null && max_staffing !== undefined && max_staffing !== '' ? parseInt(max_staffing, 10) : null;
+      const validCal = ['365_DAYS', 'MON_TO_SAT', 'MON_TO_FRI', 'CUSTOM'].includes(calendar_type)
+        ? calendar_type
+        : 'CUSTOM';
 
-      if (isNaN(minStaff) || minStaff < 0) {
-        return res.status(400).json({ success: false, message: 'Minimum staffing must be a non-negative number.' });
-      }
-
-      if (isNaN(targetStaff) || targetStaff < minStaff) {
-        return res.status(400).json({ success: false, message: 'Target staffing must be greater than or equal to minimum staffing.' });
-      }
-
-      if (maxStaff !== null) {
-        if (isNaN(maxStaff) || maxStaff < targetStaff) {
-          return res.status(400).json({ success: false, message: 'Maximum staffing cannot be less than target staffing.' });
-        }
-        if (minStaff > maxStaff) {
-          return res.status(400).json({ success: false, message: 'Minimum staffing cannot be greater than maximum staffing.' });
-        }
-      }
-
-      // 5. Insert brand_process
-      const result = query.run(`
-        INSERT INTO brand_processes (
-          brand_id, process_id, status, operating_hours,
-          min_staffing, target_staffing, max_staffing,
-          continuous_coverage, calendar_type, notes, updated_at
-        ) VALUES (?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-      `, [
+      const bp = await BrandProcess.create({
         brandId,
-        targetProcessId,
-        operating_hours,
-        minStaff,
-        targetStaff,
-        maxStaff,
-        continuous_coverage ? 1 : 0,
-        calendar_type || 'CUSTOM_WEEKLY',
-        notes ? notes.trim() : ''
-      ]);
+        processId: targetProcess._id,
+        status: 'ACTIVE',
+        operatingHours: operating_hours,
+        minStaffing: isNaN(minStaff) ? 1 : minStaff,
+        targetStaffing: isNaN(targetStaff) ? 2 : targetStaff,
+        maxStaffing: maxStaff,
+        continuousCoverage: Boolean(continuous_coverage),
+        calendarType: validCal,
+        notes: notes ? notes.trim() : ''
+      });
 
-      const brandProcessId = result.lastInsertRowid;
+      const schedDocs = DAY_NAMES.map((dayName, day) => ({
+        brandProcessId: bp._id,
+        dayOfWeek: day,
+        dayName,
+        isOpen: day !== 0,
+        openTime: day !== 0 ? '09:00' : '00:00',
+        closeTime: day !== 0 ? '18:00' : '00:00',
+        requiredStaffing: day !== 0 ? bp.minStaffing : 0
+      }));
+      await OperatingSchedule.insertMany(schedDocs);
 
-      const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-
-      // 6. Auto-generate default 7-day Operating Schedule (Mon-Sat open, Sun closed)
-      for (let day = 0; day <= 6; day++) {
-        const isOpen = day === 0 ? 0 : 1; // 0=Sunday closed by default
-        query.run(`
-          INSERT INTO operating_schedules (
-            brand_process_id, day_of_week, day_name, is_open, open_time, close_time, required_staffing
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        `, [
-          brandProcessId,
-          day,
-          DAY_NAMES[day],
-          isOpen,
-          isOpen ? '09:00' : '00:00',
-          isOpen ? '18:00' : '00:00',
-          isOpen ? minStaff : 0
-        ]);
-      }
-
-      logAuditEvent(
-        req.user.id,
-        'ADD_BRAND_PROCESS',
-        `Configured process '${proc.name}' under brand '${brand.name}' with default 6-day schedule and min staffing ${minStaff}`
-      );
-
-      const createdBP = query.get(`
-        SELECT 
-          bp.*,
-          b.name AS brand_name,
-          b.code AS brand_code,
-          p.name AS process_name,
-          p.code AS process_code
-        FROM brand_processes bp
-        JOIN brands b ON bp.brand_id = b.id
-        JOIN processes p ON bp.process_id = p.id
-        WHERE bp.id = ?
-      `, [brandProcessId]);
+      await logAuditEvent(req.user.id, 'CREATE_PROCESS', 'BRAND_PROCESS', bp._id.toString(), `Configured process '${targetProcess.name}' under brand '${brand.name}'`);
 
       return res.status(201).json({
         success: true,
-        message: `Process '${proc.name}' successfully configured for brand '${brand.name}'.`,
-        brandProcess: createdBP
+        message: `Process '${targetProcess.name}' successfully configured for brand '${brand.name}'.`,
+        brandProcess: {
+          id: bp._id.toString(),
+          brand_id: brandId,
+          brand_name: brand.name,
+          brand_code: brand.code,
+          process_id: targetProcess._id.toString(),
+          process_name: targetProcess.name,
+          process_code: targetProcess.code,
+          status: bp.status,
+          min_staffing: bp.minStaffing,
+          target_staffing: bp.targetStaffing,
+          max_staffing: bp.maxStaffing,
+          continuous_coverage: bp.continuousCoverage,
+          operating_hours: bp.operatingHours,
+          calendar_type: bp.calendarType,
+          notes: bp.notes
+        }
       });
     } catch (error) {
       console.error('[processController.addProcessToBrand Error]', error);
@@ -325,95 +282,52 @@ export const processController = {
     }
   },
 
-  /**
-   * Update Process or BrandProcess Configuration & Staffing Requirements
-   * Admin only
-   */
-  updateBrandProcess: (req, res) => {
+  updateBrandProcess: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      if (!id) {
-        return res.status(400).json({ success: false, message: 'Invalid ID specified.' });
+      const { id } = req.params;
+      if (!isValidId(id)) return res.status(400).json({ success: false, message: 'Invalid ID specified.' });
+
+      const bp = await BrandProcess.findById(id);
+      if (!bp) return res.status(404).json({ success: false, message: 'Brand process configuration not found.' });
+
+      const { min_staffing, target_staffing, max_staffing, continuous_coverage, operating_hours, calendar_type, notes, status } = req.body;
+      if (min_staffing !== undefined) bp.minStaffing = parseInt(min_staffing, 10);
+      if (target_staffing !== undefined) bp.targetStaffing = parseInt(target_staffing, 10);
+      if (max_staffing !== undefined) bp.maxStaffing = max_staffing !== null && max_staffing !== '' ? parseInt(max_staffing, 10) : null;
+      if (continuous_coverage !== undefined) bp.continuousCoverage = Boolean(continuous_coverage);
+      if (operating_hours !== undefined) bp.operatingHours = operating_hours.trim();
+      if (calendar_type !== undefined && ['365_DAYS', 'MON_TO_SAT', 'MON_TO_FRI', 'CUSTOM'].includes(calendar_type)) {
+        bp.calendarType = calendar_type;
       }
-
-      // Check whether `id` is a brand_processes.id
-      let bp = query.get('SELECT * FROM brand_processes WHERE id = ?', [id]);
-      if (!bp) {
-        return res.status(404).json({ success: false, message: 'Brand process configuration not found.' });
+      if (notes !== undefined) bp.notes = notes.trim();
+      if (status !== undefined && ['ACTIVE', 'INACTIVE'].includes(status.toUpperCase())) {
+        bp.status = status.toUpperCase();
       }
+      await bp.save();
 
-      const {
-        min_staffing,
-        target_staffing,
-        max_staffing,
-        continuous_coverage,
-        operating_hours,
-        calendar_type,
-        notes,
-        status
-      } = req.body;
+      await logAuditEvent(req.user.id, 'UPDATE_PROCESS', 'BRAND_PROCESS', id, `Updated configuration for brand process #${id}`);
 
-      let minStaff = min_staffing !== undefined ? parseInt(min_staffing, 10) : bp.min_staffing;
-      let targetStaff = target_staffing !== undefined ? parseInt(target_staffing, 10) : bp.target_staffing;
-      let maxStaff = max_staffing !== undefined ? (max_staffing !== null && max_staffing !== '' ? parseInt(max_staffing, 10) : null) : bp.max_staffing;
-
-      if (isNaN(minStaff) || minStaff < 0) {
-        return res.status(400).json({ success: false, message: 'Minimum staffing must be a non-negative number.' });
-      }
-
-      if (isNaN(targetStaff) || targetStaff < minStaff) {
-        return res.status(400).json({ success: false, message: 'Target staffing must be greater than or equal to minimum staffing.' });
-      }
-
-      if (maxStaff !== null) {
-        if (isNaN(maxStaff) || maxStaff < targetStaff) {
-          return res.status(400).json({ success: false, message: 'Maximum staffing cannot be less than target staffing.' });
-        }
-        if (minStaff > maxStaff) {
-          return res.status(400).json({ success: false, message: 'Minimum staffing cannot be greater than maximum staffing.' });
-        }
-      }
-
-      const coverage = continuous_coverage !== undefined ? (continuous_coverage ? 1 : 0) : bp.continuous_coverage;
-      const hours = operating_hours !== undefined ? operating_hours.trim() : bp.operating_hours;
-      const calType = calendar_type !== undefined ? calendar_type.trim() : bp.calendar_type;
-      const notesClean = notes !== undefined ? notes.trim() : bp.notes;
-      const finalStatus = status !== undefined && ['ACTIVE', 'INACTIVE'].includes(status.toUpperCase()) ? status.toUpperCase() : bp.status;
-
-      query.run(`
-        UPDATE brand_processes
-        SET 
-          min_staffing = ?,
-          target_staffing = ?,
-          max_staffing = ?,
-          continuous_coverage = ?,
-          operating_hours = ?,
-          calendar_type = ?,
-          notes = ?,
-          status = ?,
-          updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `, [minStaff, targetStaff, maxStaff, coverage, hours, calType, notesClean, finalStatus, id]);
-
-      logAuditEvent(req.user.id, 'UPDATE_BRAND_PROCESS', `Updated configuration for brand process #${id}`);
-
-      const updated = query.get(`
-        SELECT 
-          bp.*,
-          b.name AS brand_name,
-          b.code AS brand_code,
-          p.name AS process_name,
-          p.code AS process_code
-        FROM brand_processes bp
-        JOIN brands b ON bp.brand_id = b.id
-        JOIN processes p ON bp.process_id = p.id
-        WHERE bp.id = ?
-      `, [id]);
-
+      const populated = await BrandProcess.findById(id).populate('brandId', 'name code').populate('processId', 'name code').lean();
       return res.json({
         success: true,
         message: 'Brand process configuration updated successfully.',
-        brandProcess: updated
+        brandProcess: {
+          id: populated._id.toString(),
+          brand_id: populated.brandId?._id?.toString(),
+          brand_name: populated.brandId?.name,
+          brand_code: populated.brandId?.code,
+          process_id: populated.processId?._id?.toString(),
+          process_name: populated.processId?.name,
+          process_code: populated.processId?.code,
+          min_staffing: populated.minStaffing,
+          target_staffing: populated.targetStaffing,
+          max_staffing: populated.maxStaffing,
+          continuous_coverage: populated.continuousCoverage,
+          operating_hours: populated.operatingHours,
+          calendar_type: populated.calendarType,
+          notes: populated.notes,
+          status: populated.status
+        }
       });
     } catch (error) {
       console.error('[processController.updateBrandProcess Error]', error);
@@ -421,37 +335,19 @@ export const processController = {
     }
   },
 
-  /**
-   * Toggle Brand Process Status (ACTIVE / INACTIVE)
-   * Admin only
-   */
-  updateBrandProcessStatus: (req, res) => {
+  updateBrandProcessStatus: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
+      const { id } = req.params;
       const { status } = req.body;
-
-      if (!id) {
-        return res.status(400).json({ success: false, message: 'Invalid ID specified.' });
-      }
-
+      if (!isValidId(id)) return res.status(400).json({ success: false, message: 'Invalid ID specified.' });
       if (!status || !['ACTIVE', 'INACTIVE'].includes(status.toUpperCase())) {
         return res.status(400).json({ success: false, message: "Status must be 'ACTIVE' or 'INACTIVE'." });
       }
-
-      const bp = query.get('SELECT * FROM brand_processes WHERE id = ?', [id]);
-      if (!bp) {
-        return res.status(404).json({ success: false, message: 'Brand process configuration not found.' });
-      }
-
       const targetStatus = status.toUpperCase();
-      query.run('UPDATE brand_processes SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [targetStatus, id]);
+      const updated = await BrandProcess.findByIdAndUpdate(id, { $set: { status: targetStatus } });
+      if (!updated) return res.status(404).json({ success: false, message: 'Brand process configuration not found.' });
 
-      logAuditEvent(
-        req.user.id,
-        'UPDATE_BRAND_PROCESS_STATUS',
-        `Changed status of brand process #${id} to ${targetStatus}`
-      );
-
+      await logAuditEvent(req.user.id, 'UPDATE_PROCESS', 'BRAND_PROCESS', id, `Changed status of brand process #${id} to ${targetStatus}`);
       return res.json({
         success: true,
         message: `Brand process is now marked as ${targetStatus}.`,

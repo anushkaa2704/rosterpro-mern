@@ -1,804 +1,345 @@
-import { query } from '../database/db.js';
+import mongoose from 'mongoose';
+import {
+  BrandProcess,
+  OperatingSchedule,
+  CalendarHoliday,
+  CalendarDateOverride,
+  DAY_NAMES
+} from '../models/index.js';
+import { operatingDateService } from '../services/roster/operatingDateService.js';
 import { logAuditEvent } from '../middleware/rbac.js';
 
-const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+function isValidId(val) {
+  return Boolean(val) && mongoose.Types.ObjectId.isValid(String(val));
+}
 
-/**
- * Helper to resolve brand_process record from processId param and optional brandId query
- */
-function resolveBrandProcess(paramId, brandIdQuery) {
-  const numericId = parseInt(paramId, 10);
-  if (!numericId) return null;
+async function resolveBrandProcess(processIdParam, brandIdQuery) {
+  if (isValidId(processIdParam)) {
+    const byBp = await BrandProcess.findById(processIdParam)
+      .populate('brandId', 'name code')
+      .populate('processId', 'name code')
+      .lean();
+    if (byBp) return byBp;
 
-  // 1. Check if numericId matches a brand_processes.id directly
-  let bp = query.get(`
-    SELECT 
-      bp.*,
-      b.name AS brand_name,
-      b.code AS brand_code,
-      b.status AS brand_status,
-      p.name AS process_name,
-      p.code AS process_code,
-      p.status AS process_status
-    FROM brand_processes bp
-    JOIN brands b ON bp.brand_id = b.id
-    JOIN processes p ON bp.process_id = p.id
-    WHERE bp.id = ?
-  `, [numericId]);
-
-  if (bp) return bp;
-
-  // 2. If brandIdQuery is supplied, treat numericId as process_id
-  if (brandIdQuery) {
-    const brandId = parseInt(brandIdQuery, 10);
-    bp = query.get(`
-      SELECT 
-        bp.*,
-        b.name AS brand_name,
-        b.code AS brand_code,
-        b.status AS brand_status,
-        p.name AS process_name,
-        p.code AS process_code,
-        p.status AS process_status
-      FROM brand_processes bp
-      JOIN brands b ON bp.brand_id = b.id
-      JOIN processes p ON bp.process_id = p.id
-      WHERE bp.brand_id = ? AND bp.process_id = ?
-    `, [brandId, numericId]);
-    if (bp) return bp;
+    const filter = { processId: processIdParam };
+    if (isValidId(brandIdQuery)) filter.brandId = brandIdQuery;
+    const byProc = await BrandProcess.findOne(filter)
+      .populate('brandId', 'name code')
+      .populate('processId', 'name code')
+      .lean();
+    if (byProc) return byProc;
   }
+  return null;
+}
 
-  // 3. Check if numericId is a process_id and pick the first active brand_process
-  bp = query.get(`
-    SELECT 
-      bp.*,
-      b.name AS brand_name,
-      b.code AS brand_code,
-      b.status AS brand_status,
-      p.name AS process_name,
-      p.code AS process_code,
-      p.status AS process_status
-    FROM brand_processes bp
-    JOIN brands b ON bp.brand_id = b.id
-    JOIN processes p ON bp.process_id = p.id
-    WHERE bp.process_id = ?
-    ORDER BY bp.id ASC
-    LIMIT 1
-  `, [numericId]);
+function serializeSchedule(s) {
+  return {
+    id: s._id.toString(),
+    brand_process_id: s.brandProcessId.toString(),
+    day_of_week: s.dayOfWeek,
+    day_name: s.dayName,
+    is_open: Boolean(s.isOpen),
+    open_time: s.openTime,
+    close_time: s.closeTime,
+    required_staffing: s.requiredStaffing
+  };
+}
 
-  return bp;
+function serializeHoliday(h) {
+  return {
+    id: h._id.toString(),
+    brand_process_id: h.brandProcessId ? h.brandProcessId.toString() : null,
+    brand_id: h.brandId ? h.brandId.toString() : null,
+    name: h.name,
+    holiday_date: h.holidayDate,
+    is_closed: Boolean(h.isClosed),
+    open_time: h.openTime,
+    close_time: h.closeTime,
+    required_staffing: h.requiredStaffing,
+    description: h.description || '',
+    created_at: h.createdAt
+  };
+}
+
+function serializeOverride(o) {
+  return {
+    id: o._id.toString(),
+    brand_process_id: o.brandProcessId.toString(),
+    override_date: o.overrideDate,
+    override_type: o.overrideType,
+    is_open: Boolean(o.isOpen),
+    open_time: o.openTime,
+    close_time: o.closeTime,
+    required_staffing: o.requiredStaffing,
+    reason: o.reason,
+    created_at: o.createdAt
+  };
 }
 
 export const calendarController = {
-  /**
-   * Get Operating Calendar Configuration for a Brand-Process
-   * Returns weekly 7-day schedule, public holidays, date overrides, and staffing rules
-   */
-  getCalendar: (req, res) => {
+  getCalendar: async (req, res) => {
     try {
-      const bp = resolveBrandProcess(req.params.processId, req.query.brandId);
-      if (!bp) {
-        return res.status(404).json({ success: false, message: 'Brand process configuration not found.' });
-      }
+      const bp = await resolveBrandProcess(req.params.processId, req.query.brandId);
+      if (!bp) return res.status(404).json({ success: false, message: 'Brand process configuration not found.' });
 
-      // Check RBAC for Employee
-      if (req.user.role === 'EMPLOYEE') {
-        const assigned = query.get(`
-          SELECT id FROM employee_assignments 
-          WHERE user_id = ? AND brand_id = ? AND process_id = ? AND status = 'ACTIVE'
-        `, [req.user.id, bp.brand_id, bp.process_id]);
-        if (!assigned) {
-          return res.status(403).json({ success: false, message: 'You are not assigned to this brand process calendar.' });
-        }
-      }
-
-      // 7-day weekly schedule
-      const rawSchedule = query.all(`
-        SELECT 
-          id,
-          brand_process_id,
-          day_of_week,
-          is_open,
-          open_time,
-          close_time,
-          required_staffing
-        FROM operating_schedules
-        WHERE brand_process_id = ?
-        ORDER BY day_of_week ASC
-      `, [bp.id]);
-
-      const weeklySchedule = (rawSchedule.length === 7 ? rawSchedule : []).map(item => ({
-        ...item,
-        is_open: Boolean(item.is_open),
-        day_name: DAY_NAMES[item.day_of_week]
-      }));
-
-      // Public holidays applicable to this brand process or brand
-      const holidays = query.all(`
-        SELECT 
-          id,
-          brand_id,
-          brand_process_id,
-          name,
-          holiday_date,
-          is_closed,
-          open_time,
-          close_time,
-          required_staffing,
-          description,
-          created_at
-        FROM calendar_holidays
-        WHERE brand_process_id = ? OR brand_id = ? OR (brand_id IS NULL AND brand_process_id IS NULL)
-        ORDER BY holiday_date ASC
-      `, [bp.id, bp.brand_id]).map(h => ({
-        ...h,
-        is_closed: Boolean(h.is_closed)
-      }));
-
-      // Date overrides for this specific brand process
-      const overrides = query.all(`
-        SELECT 
-          id,
-          brand_process_id,
-          override_date,
-          override_type,
-          is_open,
-          open_time,
-          close_time,
-          required_staffing,
-          reason,
-          created_at
-        FROM calendar_date_overrides
-        WHERE brand_process_id = ?
-        ORDER BY override_date ASC
-      `, [bp.id]).map(o => ({
-        ...o,
-        is_open: Boolean(o.is_open)
-      }));
+      const [schedules, holidays, overrides] = await Promise.all([
+        OperatingSchedule.find({ brandProcessId: bp._id }).sort({ dayOfWeek: 1 }).lean(),
+        CalendarHoliday.find({ $or: [{ brandProcessId: bp._id }, { brandProcessId: null }] }).sort({ holidayDate: 1 }).lean(),
+        CalendarDateOverride.find({ brandProcessId: bp._id }).sort({ overrideDate: 1 }).lean()
+      ]);
 
       return res.json({
         success: true,
-        brandProcess: bp,
-        weeklySchedule,
-        holidays,
-        overrides
+        brandProcess: {
+          id: bp._id.toString(),
+          brand_id: bp.brandId?._id?.toString(),
+          brand_name: bp.brandId?.name,
+          process_id: bp.processId?._id?.toString(),
+          process_name: bp.processId?.name,
+          min_staffing: bp.minStaffing,
+          target_staffing: bp.targetStaffing,
+          calendar_type: bp.calendarType
+        },
+        weeklySchedule: schedules.map(serializeSchedule),
+        holidays: holidays.map(serializeHoliday),
+        overrides: overrides.map(serializeOverride)
       });
     } catch (error) {
       console.error('[calendarController.getCalendar Error]', error);
-      return res.status(500).json({ success: false, message: 'Failed to retrieve calendar configuration.' });
+      return res.status(500).json({ success: false, message: 'Failed to retrieve operating calendar.' });
     }
   },
 
-  /**
-   * Update Weekly Operating Schedule & Staffing Rules
-   * Admin only
-   */
-  updateWeeklySchedule: (req, res) => {
+  updateWeeklySchedule: async (req, res) => {
     try {
-      const bp = resolveBrandProcess(req.params.processId, req.query.brandId);
-      if (!bp) {
-        return res.status(404).json({ success: false, message: 'Brand process configuration not found.' });
+      const bp = await resolveBrandProcess(req.params.processId, req.query.brandId);
+      if (!bp) return res.status(404).json({ success: false, message: 'Brand process configuration not found.' });
+
+      const days = req.body.weeklySchedule || req.body.schedule || req.body.days || [];
+      if (!Array.isArray(days) || days.length === 0) {
+        return res.status(400).json({ success: false, message: 'Schedule days array is required.' });
       }
 
-      const { schedule, staffing } = req.body;
-
-      // Optional staffing update validation
-      if (staffing) {
-        const { min_staffing, target_staffing, max_staffing, continuous_coverage } = staffing;
-        let minStaff = min_staffing !== undefined ? parseInt(min_staffing, 10) : bp.min_staffing;
-        let targetStaff = target_staffing !== undefined ? parseInt(target_staffing, 10) : bp.target_staffing;
-        let maxStaff = max_staffing !== undefined && max_staffing !== null && max_staffing !== '' ? parseInt(max_staffing, 10) : bp.max_staffing;
-
-        if (isNaN(minStaff) || minStaff < 0) {
-          return res.status(400).json({ success: false, message: 'Minimum staffing must be non-negative.' });
-        }
-        if (isNaN(targetStaff) || targetStaff < minStaff) {
-          return res.status(400).json({ success: false, message: 'Target staffing must be greater than or equal to minimum staffing.' });
-        }
-        if (maxStaff !== null) {
-          if (isNaN(maxStaff) || maxStaff < targetStaff) {
-            return res.status(400).json({ success: false, message: 'Maximum staffing cannot be less than target staffing.' });
-          }
-          if (minStaff > maxStaff) {
-            return res.status(400).json({ success: false, message: 'Minimum staffing cannot exceed maximum staffing.' });
-          }
-        }
-
-        query.run(`
-          UPDATE brand_processes
-          SET min_staffing = ?, target_staffing = ?, max_staffing = ?, continuous_coverage = ?, updated_at = CURRENT_TIMESTAMP
-          WHERE id = ?
-        `, [
-          minStaff,
-          targetStaff,
-          maxStaff,
-          continuous_coverage !== undefined ? (continuous_coverage ? 1 : 0) : bp.continuous_coverage,
-          bp.id
-        ]);
+      for (const d of days) {
+        const dow = parseInt(d.day_of_week ?? d.dayOfWeek, 10);
+        if (isNaN(dow) || dow < 0 || dow > 6) continue;
+        const isOpen = Boolean(d.is_open ?? d.isOpen);
+        await OperatingSchedule.findOneAndUpdate(
+          { brandProcessId: bp._id, dayOfWeek: dow },
+          {
+            $set: {
+              dayName: DAY_NAMES[dow],
+              isOpen,
+              openTime: isOpen ? (d.open_time ?? d.openTime ?? '09:00') : '00:00',
+              closeTime: isOpen ? (d.close_time ?? d.closeTime ?? '18:00') : '00:00',
+              requiredStaffing: isOpen ? (parseInt(d.required_staffing ?? d.requiredStaffing ?? bp.minStaffing, 10) || 1) : 0
+            }
+          },
+          { upsert: true, returnDocument: 'after' }
+        );
       }
 
-      // Schedule update validation and write
-      if (Array.isArray(schedule) && schedule.length > 0) {
-        for (const day of schedule) {
-          const dayOfWeek = parseInt(day.day_of_week, 10);
-          if (isNaN(dayOfWeek) || dayOfWeek < 0 || dayOfWeek > 6) {
-            return res.status(400).json({ success: false, message: 'Invalid day_of_week index (0=Sun..6=Sat).' });
-          }
-
-          const isOpen = day.is_open ? 1 : 0;
-          const openTime = isOpen ? (day.open_time || '09:00') : '00:00';
-          const closeTime = isOpen ? (day.close_time || '18:00') : '00:00';
-          const reqStaff = isOpen ? (parseInt(day.required_staffing, 10) || 1) : 0;
-
-          // Check if day exists
-          const existingDay = query.get(`
-            SELECT id FROM operating_schedules 
-            WHERE brand_process_id = ? AND day_of_week = ?
-          `, [bp.id, dayOfWeek]);
-
-          if (existingDay) {
-            query.run(`
-              UPDATE operating_schedules
-              SET day_name = ?, is_open = ?, open_time = ?, close_time = ?, required_staffing = ?
-              WHERE id = ?
-            `, [DAY_NAMES[dayOfWeek], isOpen, openTime, closeTime, reqStaff, existingDay.id]);
-          } else {
-            query.run(`
-              INSERT INTO operating_schedules (brand_process_id, day_of_week, day_name, is_open, open_time, close_time, required_staffing)
-              VALUES (?, ?, ?, ?, ?, ?, ?)
-            `, [bp.id, dayOfWeek, DAY_NAMES[dayOfWeek], isOpen, openTime, closeTime, reqStaff]);
-          }
-        }
-      }
-
-      logAuditEvent(
-        req.user.id,
-        'UPDATE_CALENDAR_SCHEDULE',
-        `Updated weekly operating schedule for ${bp.brand_name} - ${bp.process_name}`
-      );
-
-      return res.json({
-        success: true,
-        message: 'Weekly operating schedule updated successfully.'
-      });
+      await logAuditEvent(req.user.id, 'UPDATE_CALENDAR', 'OPERATING_SCHEDULE', bp._id.toString(), `Updated weekly schedule for brand process ${bp._id}`);
+      const updated = await OperatingSchedule.find({ brandProcessId: bp._id }).sort({ dayOfWeek: 1 }).lean();
+      return res.json({ success: true, message: 'Weekly operating schedule updated.', weeklySchedule: updated.map(serializeSchedule) });
     } catch (error) {
       console.error('[calendarController.updateWeeklySchedule Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to update weekly schedule.' });
     }
   },
 
-  /**
-   * Visual Monthly Calendar Preview
-   * Resolves exact operational status per date using strict precedence:
-   * 1. Special Date Overrides (HIGHEST PRIORITY)
-   * 2. Public Holidays (SECOND PRIORITY)
-   * 3. Weekly Schedule (FALLBACK / NORMAL)
-   */
-  getCalendarPreview: (req, res) => {
+  getCalendarPreview: async (req, res) => {
     try {
-      const bp = resolveBrandProcess(req.params.processId, req.query.brandId);
-      if (!bp) {
-        return res.status(404).json({ success: false, message: 'Brand process configuration not found.' });
-      }
+      const bp = await resolveBrandProcess(req.params.processId, req.query.brandId);
+      if (!bp) return res.status(404).json({ success: false, message: 'Brand process configuration not found.' });
 
-      // Target month e.g. '2026-11'
-      const targetMonth = req.query.month || new Date().toISOString().slice(0, 7);
-      const [yearStr, monthStr] = targetMonth.split('-');
+      const month = req.query.month || new Date().toISOString().slice(0, 7);
+      const [yearStr, monthStr] = month.split('-');
       const year = parseInt(yearStr, 10);
-      const month = parseInt(monthStr, 10); // 1-12
+      const monthNumber = parseInt(monthStr, 10);
+      const daysInMonth = new Date(year, monthNumber, 0).getDate();
+      const startDate = `${month}-01`;
+      const endDate = `${month}-${String(daysInMonth).padStart(2, '0')}`;
 
-      if (isNaN(year) || isNaN(month) || month < 1 || month > 12) {
-        return res.status(400).json({ success: false, message: "Invalid month format. Expected 'YYYY-MM'." });
-      }
-
-      // Calculate number of days in month
-      const daysInMonth = new Date(year, month, 0).getDate();
-
-      // Fetch weekly schedule
-      const weeklySchedules = query.all(`
-        SELECT day_of_week, is_open, open_time, close_time, required_staffing
-        FROM operating_schedules
-        WHERE brand_process_id = ?
-      `, [bp.id]);
-      const scheduleMap = {};
-      weeklySchedules.forEach(s => {
-        scheduleMap[s.day_of_week] = {
-          is_open: Boolean(s.is_open),
-          open_time: s.open_time,
-          close_time: s.close_time,
-          required_staffing: s.required_staffing
-        };
+      const calData = await operatingDateService.fetchCalendarData({
+        brandProcessIds: [bp._id.toString()],
+        startDate,
+        endDate
       });
 
-      // Fetch holidays in this month
-      const monthPrefix = `${year}-${String(month).padStart(2, '0')}`;
-      const holidays = query.all(`
-        SELECT name, holiday_date, is_closed, open_time, close_time, required_staffing, description
-        FROM calendar_holidays
-        WHERE (brand_process_id = ? OR brand_id = ? OR (brand_id IS NULL AND brand_process_id IS NULL))
-          AND holiday_date LIKE ?
-      `, [bp.id, bp.brand_id, `${monthPrefix}%`]);
-      const holidayMap = {};
-      holidays.forEach(h => {
-        holidayMap[h.holiday_date] = h;
-      });
-
-      // Fetch overrides in this month
-      const overrides = query.all(`
-        SELECT override_date, override_type, is_open, open_time, close_time, required_staffing, reason
-        FROM calendar_date_overrides
-        WHERE brand_process_id = ? AND override_date LIKE ?
-      `, [bp.id, `${monthPrefix}%`]);
-      const overrideMap = {};
-      overrides.forEach(o => {
-        overrideMap[o.override_date] = o;
-      });
-
-      let operatingDaysCount = 0;
-      let closedDaysCount = 0;
-      let weeklyOffCount = 0;
-      let holidaysCount = 0;
-      let overridesCount = 0;
-      let totalRequiredStaffingSlots = 0;
-
-      const days = [];
-
-      for (let day = 1; day <= daysInMonth; day++) {
-        const dateStr = `${monthPrefix}-${String(day).padStart(2, '0')}`;
-        const dateObj = new Date(year, month - 1, day);
-        const dayOfWeek = dateObj.getDay(); // 0=Sun..6=Sat
-        const dayName = DAY_NAMES[dayOfWeek];
-
-        let resolved = {
-          date: dateStr,
-          day_number: day,
-          day_of_week: dayOfWeek,
-          day_name: dayName,
-          status: 'NORMAL',
-          is_open: true,
-          open_time: '09:00',
-          close_time: '18:00',
-          required_staffing: bp.min_staffing,
-          label: 'Normal Operating Day',
-          reason: null,
-          badge_color: 'slate'
-        };
-
-        const override = overrideMap[dateStr];
-        const holiday = holidayMap[dateStr];
-        const weekly = scheduleMap[dayOfWeek] || { is_open: dayOfWeek !== 0, open_time: '09:00', close_time: '18:00', required_staffing: bp.min_staffing };
-
-        // 1. DATE OVERRIDES (HIGHEST PRIORITY)
-        if (override) {
-          overridesCount++;
-          const isOpen = Boolean(override.is_open);
-          resolved.status = 'SPECIAL_OVERRIDE';
-          resolved.is_open = isOpen;
-          resolved.open_time = isOpen ? override.open_time : '00:00';
-          resolved.close_time = isOpen ? override.close_time : '00:00';
-          resolved.required_staffing = isOpen ? override.required_staffing : 0;
-          resolved.label = `Override: ${override.override_type.replace(/_/g, ' ')}`;
-          resolved.reason = override.reason;
-          resolved.badge_color = isOpen ? 'crimson' : 'amber';
-          resolved.override_details = override;
-        }
-        // 2. PUBLIC HOLIDAY (SECOND PRIORITY)
-        else if (holiday) {
-          holidaysCount++;
-          const isClosed = Boolean(holiday.is_closed);
-          resolved.status = isClosed ? 'HOLIDAY_CLOSED' : 'HOLIDAY_OPEN';
-          resolved.is_open = !isClosed;
-          resolved.open_time = !isClosed ? holiday.open_time : '00:00';
-          resolved.close_time = !isClosed ? holiday.close_time : '00:00';
-          resolved.required_staffing = !isClosed ? holiday.required_staffing : 0;
-          resolved.label = `Holiday: ${holiday.name}`;
-          resolved.reason = holiday.description;
-          resolved.badge_color = isClosed ? 'rose' : 'emerald';
-          resolved.holiday_details = holiday;
-        }
-        // 3. WEEKLY SCHEDULE (FALLBACK)
-        else {
-          if (!weekly.is_open) {
-            weeklyOffCount++;
-            resolved.status = 'WEEKLY_OFF';
-            resolved.is_open = false;
-            resolved.open_time = '00:00';
-            resolved.close_time = '00:00';
-            resolved.required_staffing = 0;
-            resolved.label = 'Weekly Off';
-            resolved.badge_color = 'zinc';
-          } else {
-            resolved.status = 'NORMAL';
-            resolved.is_open = true;
-            resolved.open_time = weekly.open_time;
-            resolved.close_time = weekly.close_time;
-            resolved.required_staffing = weekly.required_staffing;
-            resolved.label = 'Operating Day';
-            resolved.badge_color = 'slate';
+      const days = operatingDateService.calculateOperatingRequirements({
+        brandProcesses: [
+          {
+            id: bp._id.toString(),
+            brand_id: bp.brandId?._id?.toString(),
+            brand_name: bp.brandId?.name,
+            brand_code: bp.brandId?.code,
+            process_id: bp.processId?._id?.toString(),
+            process_name: bp.processId?.name,
+            process_code: bp.processId?.code,
+            min_staffing: bp.minStaffing,
+            target_staffing: bp.targetStaffing,
+            continuous_coverage: bp.continuousCoverage ? 1 : 0,
+            calendar_type: bp.calendarType
           }
-        }
-
-        if (resolved.is_open) {
-          operatingDaysCount++;
-          totalRequiredStaffingSlots += resolved.required_staffing;
-        } else {
-          closedDaysCount++;
-        }
-
-        days.push(resolved);
-      }
-
-      return res.json({
-        success: true,
-        month: targetMonth,
-        brandProcess: {
-          id: bp.id,
-          brand_name: bp.brand_name,
-          brand_code: bp.brand_code,
-          process_name: bp.process_name,
-          process_code: bp.process_code,
-          min_staffing: bp.min_staffing,
-          target_staffing: bp.target_staffing,
-          max_staffing: bp.max_staffing,
-          continuous_coverage: Boolean(bp.continuous_coverage)
-        },
-        summary: {
-          total_days: daysInMonth,
-          operating_days: operatingDaysCount,
-          closed_days: closedDaysCount,
-          weekly_offs: weeklyOffCount,
-          holidays_count: holidaysCount,
-          special_overrides_count: overridesCount,
-          total_required_staffing_slots: totalRequiredStaffingSlots
-        },
-        days
+        ],
+        period: { month, year, monthNumber, startDate, endDate, daysInMonth },
+        ...calData
       });
+
+      return res.json({ success: true, month, days });
     } catch (error) {
       console.error('[calendarController.getCalendarPreview Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to generate calendar preview.' });
     }
   },
 
-  /**
-   * Add Public Holiday
-   * Admin only
-   */
-  addHoliday: (req, res) => {
+  addHoliday: async (req, res) => {
     try {
-      const bp = resolveBrandProcess(req.params.processId, req.query.brandId);
-      const {
-        name,
-        holiday_date,
-        is_closed = 1,
-        open_time = '00:00',
-        close_time = '00:00',
-        required_staffing = 0,
-        description = '',
-        scope = 'PROCESS' // 'PROCESS', 'BRAND', or 'GLOBAL'
-      } = req.body;
+      const bp = await resolveBrandProcess(req.params.processId, req.query.brandId);
+      const { name, holiday_date, is_closed = true, open_time = null, close_time = null, required_staffing = 0, description = '' } = req.body;
+      if (!name || !holiday_date) return res.status(400).json({ success: false, message: 'name and holiday_date are required.' });
 
-      if (!name || !name.trim()) {
-        return res.status(400).json({ success: false, message: 'Holiday name is required.' });
-      }
-
-      if (!holiday_date || !/^\d{4}-\d{2}-\d{2}$/.test(holiday_date)) {
-        return res.status(400).json({ success: false, message: "Valid holiday_date ('YYYY-MM-DD') is required." });
-      }
-
-      const isClosedVal = is_closed ? 1 : 0;
-      const brandIdVal = scope === 'GLOBAL' ? null : (bp ? bp.brand_id : null);
-      const bpIdVal = scope === 'PROCESS' ? (bp ? bp.id : null) : null;
-
-      const result = query.run(`
-        INSERT INTO calendar_holidays (
-          brand_id, brand_process_id, name, holiday_date, is_closed, open_time, close_time, required_staffing, description
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `, [
-        brandIdVal,
-        bpIdVal,
-        name.trim(),
-        holiday_date,
-        isClosedVal,
-        isClosedVal ? '00:00' : open_time,
-        isClosedVal ? '00:00' : close_time,
-        isClosedVal ? 0 : (parseInt(required_staffing, 10) || 0),
-        description ? description.trim() : ''
-      ]);
-
-      const created = query.get('SELECT * FROM calendar_holidays WHERE id = ?', [result.lastInsertRowid]);
-
-      logAuditEvent(req.user.id, 'ADD_CALENDAR_HOLIDAY', `Added holiday '${name.trim()}' on ${holiday_date}`);
-
-      return res.status(201).json({
-        success: true,
-        message: `Public holiday '${name}' added successfully.`,
-        holiday: {
-          ...created,
-          is_closed: Boolean(created.is_closed)
-        }
+      const created = await CalendarHoliday.create({
+        brandProcessId: bp?._id || null,
+        brandId: bp?.brandId?._id || null,
+        name: name.trim(),
+        holidayDate: holiday_date.slice(0, 10),
+        isClosed: Boolean(is_closed),
+        openTime: open_time,
+        closeTime: close_time,
+        requiredStaffing: parseInt(required_staffing, 10) || 0,
+        description
       });
+
+      await logAuditEvent(req.user.id, 'CREATE_HOLIDAY', 'CALENDAR_HOLIDAY', created._id.toString(), `Added holiday '${name}' on ${holiday_date}`);
+      return res.status(201).json({ success: true, message: 'Holiday added successfully.', holiday: serializeHoliday(created.toObject()) });
     } catch (error) {
       console.error('[calendarController.addHoliday Error]', error);
-      return res.status(500).json({ success: false, message: 'Failed to add public holiday.' });
+      return res.status(500).json({ success: false, message: 'Failed to add holiday.' });
     }
   },
 
-  /**
-   * Update Public Holiday
-   * Admin only
-   */
-  updateHoliday: (req, res) => {
+  updateHoliday: async (req, res) => {
     try {
-      const holidayId = parseInt(req.params.holidayId, 10);
-      if (!holidayId) {
-        return res.status(400).json({ success: false, message: 'Invalid holiday ID specified.' });
-      }
+      const { holidayId } = req.params;
+      if (!isValidId(holidayId)) return res.status(400).json({ success: false, message: 'Invalid holiday ID.' });
+      const doc = await CalendarHoliday.findById(holidayId);
+      if (!doc) return res.status(404).json({ success: false, message: 'Holiday not found.' });
 
-      const existing = query.get('SELECT * FROM calendar_holidays WHERE id = ?', [holidayId]);
-      if (!existing) {
-        return res.status(404).json({ success: false, message: 'Holiday record not found.' });
-      }
+      const { name, holiday_date, is_closed, open_time, close_time, required_staffing, description } = req.body;
+      if (name !== undefined) doc.name = name.trim();
+      if (holiday_date !== undefined) doc.holidayDate = holiday_date.slice(0, 10);
+      if (is_closed !== undefined) doc.isClosed = Boolean(is_closed);
+      if (open_time !== undefined) doc.openTime = open_time;
+      if (close_time !== undefined) doc.closeTime = close_time;
+      if (required_staffing !== undefined) doc.requiredStaffing = parseInt(required_staffing, 10) || 0;
+      if (description !== undefined) doc.description = description;
+      await doc.save();
 
-      const {
-        name,
-        holiday_date,
-        is_closed,
-        open_time,
-        close_time,
-        required_staffing,
-        description
-      } = req.body;
-
-      const finalName = name !== undefined ? name.trim() : existing.name;
-      const finalDate = holiday_date !== undefined ? holiday_date : existing.holiday_date;
-      const finalClosed = is_closed !== undefined ? (is_closed ? 1 : 0) : existing.is_closed;
-      const finalOpen = finalClosed ? '00:00' : (open_time !== undefined ? open_time : existing.open_time);
-      const finalClose = finalClosed ? '00:00' : (close_time !== undefined ? close_time : existing.close_time);
-      const finalStaff = finalClosed ? 0 : (required_staffing !== undefined ? parseInt(required_staffing, 10) : existing.required_staffing);
-      const finalDesc = description !== undefined ? description.trim() : existing.description;
-
-      query.run(`
-        UPDATE calendar_holidays
-        SET name = ?, holiday_date = ?, is_closed = ?, open_time = ?, close_time = ?, required_staffing = ?, description = ?
-        WHERE id = ?
-      `, [finalName, finalDate, finalClosed, finalOpen, finalClose, finalStaff, finalDesc, holidayId]);
-
-      logAuditEvent(req.user.id, 'UPDATE_CALENDAR_HOLIDAY', `Updated holiday #${holidayId} ('${finalName}')`);
-
-      return res.json({
-        success: true,
-        message: `Holiday '${finalName}' updated successfully.`
-      });
+      await logAuditEvent(req.user.id, 'UPDATE_HOLIDAY', 'CALENDAR_HOLIDAY', holidayId, `Updated holiday #${holidayId}`);
+      return res.json({ success: true, message: 'Holiday updated successfully.', holiday: serializeHoliday(doc.toObject()) });
     } catch (error) {
       console.error('[calendarController.updateHoliday Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to update holiday.' });
     }
   },
 
-  /**
-   * Delete Public Holiday
-   * Admin only
-   */
-  deleteHoliday: (req, res) => {
+  deleteHoliday: async (req, res) => {
     try {
-      const holidayId = parseInt(req.params.holidayId, 10);
-      if (!holidayId) {
-        return res.status(400).json({ success: false, message: 'Invalid holiday ID specified.' });
-      }
+      const { holidayId } = req.params;
+      if (!isValidId(holidayId)) return res.status(400).json({ success: false, message: 'Invalid holiday ID.' });
+      const deleted = await CalendarHoliday.findByIdAndDelete(holidayId);
+      if (!deleted) return res.status(404).json({ success: false, message: 'Holiday not found.' });
 
-      const existing = query.get('SELECT * FROM calendar_holidays WHERE id = ?', [holidayId]);
-      if (!existing) {
-        return res.status(404).json({ success: false, message: 'Holiday record not found.' });
-      }
-
-      query.run('DELETE FROM calendar_holidays WHERE id = ?', [holidayId]);
-
-      logAuditEvent(req.user.id, 'DELETE_CALENDAR_HOLIDAY', `Deleted holiday '${existing.name}' on ${existing.holiday_date}`);
-
-      return res.json({
-        success: true,
-        message: `Holiday '${existing.name}' removed.`
-      });
+      await logAuditEvent(req.user.id, 'DELETE_HOLIDAY', 'CALENDAR_HOLIDAY', holidayId, `Deleted holiday #${holidayId}`);
+      return res.json({ success: true, message: 'Holiday deleted successfully.' });
     } catch (error) {
       console.error('[calendarController.deleteHoliday Error]', error);
-      return res.status(500).json({ success: false, message: 'Failed to remove holiday.' });
+      return res.status(500).json({ success: false, message: 'Failed to delete holiday.' });
     }
   },
 
-  /**
-   * Add Special Date Override
-   * Admin only
-   */
-  addOverride: (req, res) => {
+  addOverride: async (req, res) => {
     try {
-      const bp = resolveBrandProcess(req.params.processId, req.query.brandId);
-      if (!bp) {
-        return res.status(404).json({ success: false, message: 'Brand process configuration not found.' });
-      }
+      const bp = await resolveBrandProcess(req.params.processId, req.query.brandId);
+      if (!bp) return res.status(404).json({ success: false, message: 'Brand process configuration not found.' });
 
-      const {
-        override_date,
-        override_type = 'WORKING_SUNDAY',
-        is_open = 1,
-        open_time = '09:00',
-        close_time = '18:00',
-        required_staffing = 1,
-        reason = ''
-      } = req.body;
+      const { override_date, override_type = 'SPECIAL_EVENT', is_open = true, open_time = null, close_time = null, required_staffing = null, reason } = req.body;
+      if (!override_date || !reason) return res.status(400).json({ success: false, message: 'override_date and reason are required.' });
 
-      if (!override_date || !/^\d{4}-\d{2}-\d{2}$/.test(override_date)) {
-        return res.status(400).json({ success: false, message: "Valid override_date ('YYYY-MM-DD') is required." });
-      }
-
-      const isOpenVal = is_open ? 1 : 0;
-
-      // Upsert override for this brand_process on this exact date
-      const existing = query.get(`
-        SELECT id FROM calendar_date_overrides 
-        WHERE brand_process_id = ? AND override_date = ?
-      `, [bp.id, override_date]);
-
-      let overrideId;
-      if (existing) {
-        query.run(`
-          UPDATE calendar_date_overrides
-          SET override_type = ?, is_open = ?, open_time = ?, close_time = ?, required_staffing = ?, reason = ?
-          WHERE id = ?
-        `, [
-          override_type,
-          isOpenVal,
-          isOpenVal ? open_time : '00:00',
-          isOpenVal ? close_time : '00:00',
-          isOpenVal ? (parseInt(required_staffing, 10) || 1) : 0,
-          reason ? reason.trim() : '',
-          existing.id
-        ]);
-        overrideId = existing.id;
-      } else {
-        const result = query.run(`
-          INSERT INTO calendar_date_overrides (
-            brand_process_id, override_date, override_type, is_open, open_time, close_time, required_staffing, reason
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        `, [
-          bp.id,
-          override_date,
-          override_type,
-          isOpenVal,
-          isOpenVal ? open_time : '00:00',
-          isOpenVal ? close_time : '00:00',
-          isOpenVal ? (parseInt(required_staffing, 10) || 1) : 0,
-          reason ? reason.trim() : ''
-        ]);
-        overrideId = result.lastInsertRowid;
-      }
-
-      logAuditEvent(
-        req.user.id,
-        'ADD_CALENDAR_OVERRIDE',
-        `Added override (${override_type}) for ${bp.brand_code}-${bp.process_code} on ${override_date}`
+      const doc = await CalendarDateOverride.findOneAndUpdate(
+        { brandProcessId: bp._id, overrideDate: override_date.slice(0, 10) },
+        {
+          $set: {
+            overrideType: override_type,
+            isOpen: Boolean(is_open),
+            openTime: open_time,
+            closeTime: close_time,
+            requiredStaffing: required_staffing !== null && required_staffing !== '' ? parseInt(required_staffing, 10) : null,
+            reason: reason.trim()
+          }
+        },
+        { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
       );
 
-      const created = query.get('SELECT * FROM calendar_date_overrides WHERE id = ?', [overrideId]);
-
-      return res.status(201).json({
-        success: true,
-        message: `Date override for ${override_date} saved successfully.`,
-        override: {
-          ...created,
-          is_open: Boolean(created.is_open)
-        }
-      });
+      await logAuditEvent(req.user.id, 'CREATE_OVERRIDE', 'CALENDAR_OVERRIDE', doc._id.toString(), `Added date override on ${override_date}`);
+      return res.status(201).json({ success: true, message: 'Date override saved.', override: serializeOverride(doc.toObject()) });
     } catch (error) {
       console.error('[calendarController.addOverride Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to add date override.' });
     }
   },
 
-  /**
-   * Update Date Override
-   * Admin only
-   */
-  updateOverride: (req, res) => {
+  updateOverride: async (req, res) => {
     try {
-      const overrideId = parseInt(req.params.overrideId, 10);
-      if (!overrideId) {
-        return res.status(400).json({ success: false, message: 'Invalid override ID specified.' });
-      }
+      const { overrideId } = req.params;
+      if (!isValidId(overrideId)) return res.status(400).json({ success: false, message: 'Invalid override ID.' });
+      const doc = await CalendarDateOverride.findById(overrideId);
+      if (!doc) return res.status(404).json({ success: false, message: 'Date override not found.' });
 
-      const existing = query.get('SELECT * FROM calendar_date_overrides WHERE id = ?', [overrideId]);
-      if (!existing) {
-        return res.status(404).json({ success: false, message: 'Override record not found.' });
-      }
+      const { override_date, override_type, is_open, open_time, close_time, required_staffing, reason } = req.body;
+      if (override_date !== undefined) doc.overrideDate = override_date.slice(0, 10);
+      if (override_type !== undefined) doc.overrideType = override_type;
+      if (is_open !== undefined) doc.isOpen = Boolean(is_open);
+      if (open_time !== undefined) doc.openTime = open_time;
+      if (close_time !== undefined) doc.closeTime = close_time;
+      if (required_staffing !== undefined) doc.requiredStaffing = required_staffing !== null ? parseInt(required_staffing, 10) : null;
+      if (reason !== undefined) doc.reason = reason.trim();
+      await doc.save();
 
-      const {
-        override_type,
-        is_open,
-        open_time,
-        close_time,
-        required_staffing,
-        reason
-      } = req.body;
-
-      const finalType = override_type !== undefined ? override_type : existing.override_type;
-      const finalIsOpen = is_open !== undefined ? (is_open ? 1 : 0) : existing.is_open;
-      const finalOpen = finalIsOpen ? (open_time || existing.open_time) : '00:00';
-      const finalClose = finalIsOpen ? (close_time || existing.close_time) : '00:00';
-      const finalStaff = finalIsOpen ? (parseInt(required_staffing, 10) || 1) : 0;
-      const finalReason = reason !== undefined ? reason.trim() : existing.reason;
-
-      query.run(`
-        UPDATE calendar_date_overrides
-        SET override_type = ?, is_open = ?, open_time = ?, close_time = ?, required_staffing = ?, reason = ?
-        WHERE id = ?
-      `, [finalType, finalIsOpen, finalOpen, finalClose, finalStaff, finalReason, overrideId]);
-
-      logAuditEvent(req.user.id, 'UPDATE_CALENDAR_OVERRIDE', `Updated date override #${overrideId}`);
-
-      return res.json({
-        success: true,
-        message: 'Date override updated successfully.'
-      });
+      await logAuditEvent(req.user.id, 'UPDATE_OVERRIDE', 'CALENDAR_OVERRIDE', overrideId, `Updated date override #${overrideId}`);
+      return res.json({ success: true, message: 'Date override updated.', override: serializeOverride(doc.toObject()) });
     } catch (error) {
       console.error('[calendarController.updateOverride Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to update date override.' });
     }
   },
 
-  /**
-   * Delete Date Override
-   * Admin only
-   */
-  deleteOverride: (req, res) => {
+  deleteOverride: async (req, res) => {
     try {
-      const overrideId = parseInt(req.params.overrideId, 10);
-      if (!overrideId) {
-        return res.status(400).json({ success: false, message: 'Invalid override ID specified.' });
-      }
+      const { overrideId } = req.params;
+      if (!isValidId(overrideId)) return res.status(400).json({ success: false, message: 'Invalid override ID.' });
+      const deleted = await CalendarDateOverride.findByIdAndDelete(overrideId);
+      if (!deleted) return res.status(404).json({ success: false, message: 'Date override not found.' });
 
-      const existing = query.get('SELECT * FROM calendar_date_overrides WHERE id = ?', [overrideId]);
-      if (!existing) {
-        return res.status(404).json({ success: false, message: 'Override record not found.' });
-      }
-
-      query.run('DELETE FROM calendar_date_overrides WHERE id = ?', [overrideId]);
-
-      logAuditEvent(req.user.id, 'DELETE_CALENDAR_OVERRIDE', `Deleted override on ${existing.override_date}`);
-
-      return res.json({
-        success: true,
-        message: 'Date override removed successfully.'
-      });
+      await logAuditEvent(req.user.id, 'DELETE_OVERRIDE', 'CALENDAR_OVERRIDE', overrideId, `Deleted date override #${overrideId}`);
+      return res.json({ success: true, message: 'Date override deleted.' });
     } catch (error) {
       console.error('[calendarController.deleteOverride Error]', error);
-      return res.status(500).json({ success: false, message: 'Failed to remove date override.' });
+      return res.status(500).json({ success: false, message: 'Failed to delete date override.' });
     }
   },
 
-  /**
-   * Get All Public / Gazetted Holidays (Optionally filtered by month)
-   */
-  getAllHolidays: (req, res) => {
+  getAllHolidays: async (req, res) => {
     try {
-      const { month } = req.query; // e.g. '2026-11'
-      let holidays;
-      if (month) {
-        holidays = query.all(`
-          SELECT id, name, holiday_date, is_closed, description
-          FROM calendar_holidays
-          WHERE holiday_date LIKE ?
-          ORDER BY holiday_date ASC
-        `, [`${month}%`]);
-      } else {
-        holidays = query.all(`
-          SELECT id, name, holiday_date, is_closed, description
-          FROM calendar_holidays
-          ORDER BY holiday_date ASC
-        `);
-      }
-      return res.json({ success: true, holidays });
+      const { month } = req.query;
+      const filter = month ? { holidayDate: { $regex: `^${month}-` } } : {};
+      const docs = await CalendarHoliday.find(filter).sort({ holidayDate: 1 }).lean();
+      return res.json({ success: true, holidays: docs.map(serializeHoliday) });
     } catch (error) {
       console.error('[calendarController.getAllHolidays Error]', error);
-      return res.status(500).json({ success: false, message: 'Failed to retrieve holidays' });
+      return res.status(500).json({ success: false, message: 'Failed to retrieve holidays.' });
     }
   }
 };

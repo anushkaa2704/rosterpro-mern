@@ -1,7 +1,7 @@
 # RosterPro — Smart Workforce & Roster Management System
 
 > **Enterprise workforce scheduling and operational calendar governance engine built for multi-brand D2C customer operations.**  
-> Developed by **Anushka Patil** for the Datastraw Tech Internship Assessment.
+> Developed by **Anushka Patil** for multi-brand D2C customer operations.
 
 ---
 

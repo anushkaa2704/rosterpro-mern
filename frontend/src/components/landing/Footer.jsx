@@ -20,13 +20,13 @@ export default function Footer() {
                   Roster<span className="text-[#FF4D6D]">Pro</span>
                 </span>
                 <span className="text-[10px] font-semibold tracking-wider text-[#9CA3AF] uppercase mt-0.5">
-                  Datastraw Technologies
+                  Workforce Operations
                 </span>
               </div>
             </div>
 
             <p className="text-xs sm:text-sm text-[#9CA3AF] leading-relaxed max-w-sm mb-5 font-normal">
-              Enterprise Workforce & Roster Management System. Tailored for Datastraw's omnichannel customer experience pods, multi-calendar D2C brands, and frontline specialists.
+              Enterprise Workforce & Roster Management System built for multi-brand D2C customer operations, omnichannel support pods, and frontline specialists.
             </p>
 
             <div className="flex items-center gap-2 text-xs text-[#C5C5C8]">
@@ -89,7 +89,7 @@ export default function Footer() {
 
             <div>
               <h4 className="text-xs uppercase font-mono font-bold tracking-wider text-white mb-4">
-                Datastraw Portals
+                Portals
               </h4>
               <ul className="space-y-2.5 text-xs">
                 <li>
@@ -98,10 +98,7 @@ export default function Footer() {
                   </a>
                 </li>
                 <li>
-                  <a href="https://www.datastraw.in" target="_blank" rel="noreferrer" className="hover:text-[#FF4D6D] transition-colors flex items-center gap-1">
-                    <span>Company Website</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
+                  <span className="text-[#9CA3AF]">Multi-Brand D2C Ops</span>
                 </li>
                 <li>
                   <span className="text-[#9CA3AF]">v2.4.0-Production</span>
@@ -115,7 +112,7 @@ export default function Footer() {
         {/* Bottom Attribution Bar */}
         <div className="pt-8 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-[#9CA3AF]">
           <div>
-            © {currentYear} Datastraw Technologies. Built for Smart Roster Management System Assessment.
+            © {currentYear} RosterPro. Built for Multi-Brand D2C Customer Operations.
           </div>
           <div className="flex items-center gap-4 text-xs">
             <span>Confidential & Proprietary</span>

@@ -33,7 +33,7 @@ export default function Navbar() {
     >
       <div className="max-w-7xl mx-auto px-4 sm:px-8 lg:px-12">
         <div className="flex items-center justify-between">
-          {/* Logo & Datastraw Brand Identity */}
+          {/* Logo & Brand Identity */}
           <a href="#hero" className="flex items-center gap-3.5 group">
             <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-gradient-to-br from-[#950740] to-[#C3073F] border border-white/20 flex items-center justify-center transition-transform group-hover:scale-105 shadow-md shadow-[#C3073F]/40">
               <span className="w-3 h-3 rounded-xs bg-white shadow-[0_0_8px_#ffffff]" />
@@ -43,7 +43,7 @@ export default function Navbar() {
                 Roster<span className="text-[#FF4D6D]">Pro</span>
               </span>
               <span className="text-[10px] font-bold tracking-wider text-[#9CA3AF] uppercase mt-1">
-                Datastraw CX Infrastructure
+                Multi-Brand D2C Operations
               </span>
             </div>
           </a>

@@ -1,4 +1,12 @@
-import { query } from '../../database/db.js';
+import mongoose from 'mongoose';
+import {
+  User,
+  Roster,
+  RosterVersion,
+  RosterAssignment,
+  CoverageGap,
+  RosterConflict
+} from '../../models/index.js';
 import { rosterInputService } from './rosterInputService.js';
 import { operatingDateService } from './operatingDateService.js';
 import { employeeEligibilityService } from './employeeEligibilityService.js';
@@ -10,7 +18,7 @@ import { notificationService } from '../notificationService.js';
 
 export const rosterGenerationService = {
   /**
-   * Core Deterministic Constraint-Aware Monthly Roster Generator
+   * Core Deterministic Constraint-Aware Monthly Roster Generator (MongoDB + Atlas Replica-Set Transaction)
    */
   generateMonthlyRoster: async ({
     month,
@@ -23,16 +31,31 @@ export const rosterGenerationService = {
     changeNotes = 'Initial draft generation'
   }) => {
     const startTime = Date.now();
+    const validScopeId =
+      scopeId && mongoose.Types.ObjectId.isValid(String(scopeId)) ? String(scopeId) : null;
 
     let effectiveUserId = generatedBy || requestedByUserId;
-    const userExists = effectiveUserId ? query.get('SELECT id FROM users WHERE id = ?', [effectiveUserId]) : null;
+    const userExists =
+      effectiveUserId && mongoose.Types.ObjectId.isValid(String(effectiveUserId))
+        ? await User.findById(effectiveUserId).select('_id').lean()
+        : null;
     if (!userExists) {
-      const defaultAdmin = query.get("SELECT id FROM users WHERE role_id = 1 LIMIT 1");
-      effectiveUserId = defaultAdmin?.id || 337;
+      const defaultAdmin = await User.findOne({ role: 'ADMIN' }).select('_id').lean();
+      if (!defaultAdmin) {
+        throw new Error('No Admin user found in MongoDB. Run `npm --prefix backend run seed` first.');
+      }
+      effectiveUserId = defaultAdmin._id.toString();
+    } else {
+      effectiveUserId = userExists._id.toString();
     }
 
-    // 1. Fetch Input Data
-    const inputData = rosterInputService.fetchInputData({ month, year, scope, scopeId });
+    // 1. Fetch Input Data from MongoDB
+    const inputData = await rosterInputService.fetchInputData({
+      month,
+      year,
+      scope,
+      scopeId: validScopeId
+    });
 
     // 2. Pre-validate Inputs
     const preValidation = rosterInputService.preValidateInputs(inputData);
@@ -63,33 +86,29 @@ export const rosterGenerationService = {
 
     // 6. Group Requirements by Date for Coordinated Daily Allocation
     const requirementsByDate = new Map();
-    requirements.forEach(req => {
+    requirements.forEach((req) => {
       const list = requirementsByDate.get(req.date) || [];
       list.push(req);
       requirementsByDate.set(req.date, list);
     });
 
-    // Sort dates chronologically
     const sortedDates = Array.from(requirementsByDate.keys()).sort();
     const generatedAssignments = [];
 
-    // 7. Deterministic Allocation Loop across Operating Dates
-    sortedDates.forEach(date => {
+    // 7. Deterministic Allocation Loop across Operating Dates (pure in-memory)
+    sortedDates.forEach((date) => {
       const dayReqs = requirementsByDate.get(date) || [];
-      // Tracks employees already assigned to any brand/process on this date to strictly prevent double-booking
       const assignedEmployeesOnDate = new Set();
 
-      // Sort requirements on same date: higher required staffing first, then dedicated processes
       dayReqs.sort((a, b) => b.requiredStaffing - a.requiredStaffing);
 
-      dayReqs.forEach(req => {
+      dayReqs.forEach((req) => {
         if (!req.isOpen || req.requiredStaffing <= 0) {
-          return; // Skip closed dates
+          return;
         }
 
-        // Filter eligible candidates
         const eligibleCandidates = [];
-        inputData.employees.forEach(emp => {
+        inputData.employees.forEach((emp) => {
           const check = employeeEligibilityService.checkEligibility({
             employee: emp,
             date: req.date,
@@ -110,7 +129,6 @@ export const rosterGenerationService = {
           }
         });
 
-        // Rank candidates using soft constraints & workload fairness
         const rankedCandidates = workloadBalancingService.rankCandidates({
           candidates: eligibleCandidates,
           date: req.date,
@@ -120,14 +138,12 @@ export const rosterGenerationService = {
           workloadState
         });
 
-        // Allocate up to requiredStaffing
         const countToAssign = Math.min(req.requiredStaffing, rankedCandidates.length);
 
         for (let i = 0; i < countToAssign; i++) {
-          const selected = rankedCandidates[i];
-          const emp = selected.employee;
+          const emp = rankedCandidates[i].employee;
 
-          const assignment = {
+          generatedAssignments.push({
             userId: emp.id,
             employeeName: emp.name,
             employeeId: emp.employee_id,
@@ -143,12 +159,10 @@ export const rosterGenerationService = {
             endTime: req.closeTime || '18:00',
             source: 'AUTO',
             status: 'ASSIGNED'
-          };
+          });
 
-          generatedAssignments.push(assignment);
           assignedEmployeesOnDate.add(emp.id);
 
-          // Update workload tracking
           workloadBalancingService.recordAssignment(
             workloadState,
             emp.id,
@@ -163,7 +177,7 @@ export const rosterGenerationService = {
     // 8. Analyze Coverage Gaps and Metrics
     const coverageReport = coverageAnalysisService.analyzeCoverage({
       requirements,
-      assignments: generatedAssignments.map(a => ({
+      assignments: generatedAssignments.map((a) => ({
         user_id: a.userId,
         brand_id: a.brandId,
         process_id: a.processId,
@@ -175,7 +189,7 @@ export const rosterGenerationService = {
 
     // 9. Run Conflict Validation Engine
     const conflictReport = rosterConflictService.detectConflicts({
-      assignments: generatedAssignments.map(a => ({
+      assignments: generatedAssignments.map((a) => ({
         user_id: a.userId,
         brand_id: a.brandId,
         process_id: a.processId,
@@ -193,154 +207,151 @@ export const rosterGenerationService = {
 
     const executionTimeMs = Date.now() - startTime;
 
-    // 10. Persist Roster in Relational Database using Atomic Transaction
-    const persisted = query.transaction(() => {
-      let rosterId = targetRosterId;
-      let versionNumber = 1;
+    // 10. Persist Atomically Using Mongoose Replica-Set Transaction
+    const session = await mongoose.startSession();
+    let persisted;
+    try {
+      await session.withTransaction(async () => {
+        let rosterDoc;
+        let versionNumber = 1;
 
-      if (!rosterId) {
-        // Create new Roster
-        const scopeCode = scope === 'ORGANIZATION' ? 'ALL' : `${scope}-${scopeId || 0}`;
-        const rosterCode = `RST-${month}-${scopeCode}-V1`;
+        if (!targetRosterId) {
+          const existingRoster = await Roster.findOne({
+            month,
+            scope,
+            scopeId: validScopeId
+          }).session(session);
 
-        // Check if roster already exists for period and scope
-        const existingRoster = query.get(`
-          SELECT id, current_version, status FROM rosters
-          WHERE month = ? AND scope = ? AND (scope_id = ? OR (scope_id IS NULL AND ? IS NULL))
-        `, [month, scope, scopeId, scopeId]);
-
-        if (existingRoster) {
-          rosterId = existingRoster.id;
-          versionNumber = existingRoster.current_version + 1;
-          query.run(`
-            UPDATE rosters 
-            SET current_version = ?, status = 'DRAFT', updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-          `, [versionNumber, rosterId]);
+          if (existingRoster) {
+            versionNumber = existingRoster.currentVersion + 1;
+            existingRoster.currentVersion = versionNumber;
+            existingRoster.status = 'DRAFT';
+            await existingRoster.save({ session });
+            rosterDoc = existingRoster;
+          } else {
+            const scopeCode = scope === 'ORGANIZATION' ? 'ALL' : `${scope}-${validScopeId || 0}`;
+            const rosterCode = `RST-${month}-${scopeCode}-V1`;
+            const [createdRoster] = await Roster.create(
+              [
+                {
+                  code: rosterCode,
+                  month,
+                  year: inputData.period.year,
+                  scope,
+                  scopeId: validScopeId,
+                  status: 'DRAFT',
+                  currentVersion: 1,
+                  generatedBy: effectiveUserId
+                }
+              ],
+              { session }
+            );
+            rosterDoc = createdRoster;
+            versionNumber = 1;
+          }
         } else {
-          const insertRoster = query.run(`
-            INSERT INTO rosters (
-              code, month, year, scope, scope_id, status, current_version, generated_by
-            ) VALUES (?, ?, ?, ?, ?, 'DRAFT', 1, ?)
-          `, [rosterCode, month, inputData.period.year, scope, scopeId, effectiveUserId]);
-          rosterId = insertRoster.lastInsertRowid;
-          versionNumber = 1;
+          const existing = await Roster.findById(targetRosterId).session(session);
+          if (!existing) {
+            throw new Error('Target roster not found.');
+          }
+          versionNumber = (existing.currentVersion || 1) + 1;
+          existing.currentVersion = versionNumber;
+          existing.status = 'DRAFT';
+          await existing.save({ session });
+          rosterDoc = existing;
         }
-      } else {
-        const existing = query.get('SELECT current_version FROM rosters WHERE id = ?', [rosterId]);
-        versionNumber = (existing?.current_version || 1) + 1;
-        query.run(`
-          UPDATE rosters 
-          SET current_version = ?, status = 'DRAFT', updated_at = CURRENT_TIMESTAMP
-          WHERE id = ?
-        `, [versionNumber, rosterId]);
-      }
 
-      // Create Roster Version Record
-      const summaryPayload = {
-        ...coverageReport.summary,
-        hardViolationCount: conflictReport.hardViolationCount,
-        warningCount: conflictReport.warningCount,
-        executionTimeMs,
-        generatedAt: new Date().toISOString()
-      };
-
-      const insertVersion = query.run(`
-        INSERT INTO roster_versions (
-          roster_id, version_number, status, summary_json, change_summary, created_by
-        ) VALUES (?, ?, 'DRAFT', ?, ?, ?)
-      `, [rosterId, versionNumber, JSON.stringify(summaryPayload), changeNotes, effectiveUserId]);
-      const versionId = insertVersion.lastInsertRowid;
-
-      // Insert Roster Assignments
-      for (const a of generatedAssignments) {
-        query.run(`
-          INSERT INTO roster_assignments (
-            roster_id, roster_version_id, user_id, brand_id, process_id, pod_id,
-            date, shift_type, start_time, end_time, source, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `, [
-          rosterId,
-          versionId,
-          a.userId,
-          a.brandId,
-          a.processId,
-          a.podId || null,
-          a.date,
-          a.shiftType,
-          a.startTime,
-          a.endTime,
-          a.source,
-          a.status
-        ]);
-      }
-
-      // Insert Coverage Gaps
-      for (const g of coverageReport.gaps) {
-        query.run(`
-          INSERT INTO roster_coverage_gaps (
-            roster_id, roster_version_id, date, brand_id, process_id,
-            required_staffing, assigned_staffing, shortage, reason, recommendation
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `, [
-          rosterId,
-          versionId,
-          g.date,
-          g.brandId,
-          g.processId,
-          g.requiredStaffing,
-          g.assignedStaffing,
-          g.shortage,
-          g.reason,
-          g.recommendation
-        ]);
-      }
-
-      // Insert Conflicts
-      for (const c of conflictReport.conflicts) {
-        query.run(`
-          INSERT INTO roster_conflicts (
-            roster_id, roster_version_id, date, user_id, conflict_type, severity, description
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        `, [
-          rosterId,
-          versionId,
-          c.date,
-          c.userId || null,
-          c.conflictType,
-          c.severity,
-          c.description
-        ]);
-      }
-
-      // Optional Generation Run Log
-      try {
-        query.run(`
-          INSERT INTO roster_generation_runs (
-            roster_id, triggered_by, month, scope, scope_id, execution_time_ms,
-            input_metrics_json, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'SUCCESS')
-        `, [
-          rosterId,
-          effectiveUserId,
-          month,
-          scope,
-          scopeId,
+        const summaryPayload = {
+          ...coverageReport.summary,
+          hardViolationCount: conflictReport.hardViolationCount,
+          warningCount: conflictReport.warningCount,
           executionTimeMs,
-          JSON.stringify(preValidation.stats)
-        ]);
-      } catch (e) {
-        // Ignored if optional telemetry table is removed
+          generatedAt: new Date().toISOString()
+        };
+
+        const [versionDoc] = await RosterVersion.create(
+          [
+            {
+              rosterId: rosterDoc._id,
+              versionNumber,
+              status: 'DRAFT',
+              summaryJson: summaryPayload,
+              changeSummary: changeNotes,
+              createdBy: effectiveUserId
+            }
+          ],
+          { session }
+        );
+
+        if (generatedAssignments.length > 0) {
+          const assignmentDocs = generatedAssignments.map((a) => ({
+            rosterId: rosterDoc._id,
+            rosterVersionId: versionDoc._id,
+            userId: a.userId,
+            brandId: a.brandId,
+            processId: a.processId,
+            podId: a.podId || null,
+            date: a.date,
+            shiftType: a.shiftType,
+            startTime: a.startTime,
+            endTime: a.endTime,
+            source: a.source,
+            status: a.status
+          }));
+          await RosterAssignment.insertMany(assignmentDocs, { session });
+        }
+
+        if (coverageReport.gaps.length > 0) {
+          const gapDocs = coverageReport.gaps.map((g) => ({
+            rosterId: rosterDoc._id,
+            rosterVersionId: versionDoc._id,
+            date: g.date,
+            brandId: g.brandId,
+            processId: g.processId,
+            requiredStaffing: g.requiredStaffing,
+            assignedStaffing: g.assignedStaffing,
+            shortage: g.shortage,
+            reason: g.reason,
+            recommendation: g.recommendation
+          }));
+          await CoverageGap.insertMany(gapDocs, { session });
+        }
+
+        if (conflictReport.conflicts.length > 0) {
+          const conflictDocs = conflictReport.conflicts.map((c) => ({
+            rosterId: rosterDoc._id,
+            rosterVersionId: versionDoc._id,
+            date: c.date,
+            userId: c.userId || null,
+            brandId: c.brandId || null,
+            processId: c.processId || null,
+            conflictType: c.conflictType,
+            severity: c.severity,
+            description: c.description
+          }));
+          await RosterConflict.insertMany(conflictDocs, { session });
+        }
+
+        persisted = {
+          rosterId: rosterDoc._id.toString(),
+          versionId: versionDoc._id.toString(),
+          versionNumber
+        };
+      });
+    } catch (err) {
+      if (err && err.code === 11000) {
+        const dupErr = new Error(
+          'Duplicate key conflict prevented double-booking (employee already assigned on this date in this roster version).'
+        );
+        dupErr.statusCode = 409;
+        throw dupErr;
       }
+      throw err;
+    } finally {
+      await session.endSession();
+    }
 
-      return {
-        rosterId,
-        versionId,
-        versionNumber
-      };
-    });
-
-    logAuditEvent(
+    await logAuditEvent(
       effectiveUserId,
       'GENERATE_ROSTER',
       'ROSTER',
@@ -351,14 +362,18 @@ export const rosterGenerationService = {
       changeNotes || 'Automated monthly generation run'
     );
 
-    notificationService.createNotification({
-      role: 'ADMIN',
-      type: 'ROSTER_VERSION_GENERATED',
-      title: `New Roster Version Generated`,
-      message: `Roster #${persisted.rosterId} (v${persisted.versionNumber}) for ${month} created with ${generatedAssignments.length} shifts.`,
-      link: '/admin?tab=roster',
-      metadata: { rosterId: persisted.rosterId, versionNumber: persisted.versionNumber }
-    });
+    try {
+      notificationService.createNotification({
+        role: 'ADMIN',
+        type: 'ROSTER_VERSION_GENERATED',
+        title: 'New Roster Version Generated',
+        message: `Roster #${persisted.rosterId} (v${persisted.versionNumber}) for ${month} created with ${generatedAssignments.length} shifts.`,
+        link: '/admin?tab=roster',
+        metadata: { rosterId: persisted.rosterId, versionNumber: persisted.versionNumber }
+      });
+    } catch {
+      // Non-blocking during phased migration while notifications remain on legacy SQLite
+    }
 
     return {
       success: true,
@@ -367,7 +382,7 @@ export const rosterGenerationService = {
       versionNumber: persisted.versionNumber,
       month,
       scope,
-      scopeId,
+      scopeId: validScopeId,
       status: 'DRAFT',
       executionTimeMs,
       summary: {
@@ -383,4 +398,3 @@ export const rosterGenerationService = {
     };
   }
 };
-

@@ -1,7 +1,14 @@
-import { query } from '../../database/db.js';
+import mongoose from 'mongoose';
+import {
+  Roster,
+  RosterVersion,
+  RosterAssignment,
+  CoverageGap,
+  RosterConflict,
+  PodMembership
+} from '../../models/index.js';
 import { rosterInputService } from './rosterInputService.js';
 import { operatingDateService } from './operatingDateService.js';
-import { employeeEligibilityService } from './employeeEligibilityService.js';
 import { coverageAnalysisService } from './coverageAnalysisService.js';
 import { rosterConflictService } from './rosterConflictService.js';
 import { logAuditEvent } from '../../middleware/rbac.js';
@@ -9,46 +16,35 @@ import { notificationService } from '../notificationService.js';
 
 export const rosterValidationService = {
   /**
-   * Re-validate a roster version in-place and update its stored conflicts & coverage gaps
+   * Re-validate a roster version in-place and refresh stored conflicts & coverage gaps
    */
-  validateVersion: ({ rosterId, versionId }) => {
-    const roster = query.get('SELECT * FROM rosters WHERE id = ?', [rosterId]);
+  validateVersion: async ({ rosterId, versionId }) => {
+    const roster = await Roster.findById(rosterId).lean();
     if (!roster) throw new Error('Roster not found.');
 
-    const version = query.get('SELECT * FROM roster_versions WHERE id = ? AND roster_id = ?', [versionId, rosterId]);
+    const version = await RosterVersion.findOne({ _id: versionId, rosterId }).lean();
     if (!version) throw new Error('Roster version not found.');
 
-    // 1. Fetch current assignments for this version
-    const assignments = query.all(`
-      SELECT 
-        ra.id,
-        ra.user_id,
-        ra.brand_id,
-        ra.process_id,
-        ra.pod_id,
-        ra.date,
-        ra.shift_type,
-        ra.start_time,
-        ra.end_time,
-        ra.source,
-        ra.status,
-        u.name as employee_name,
-        u.employee_id,
-        b.name as brand_name,
-        p.name as process_name
-      FROM roster_assignments ra
-      JOIN users u ON u.id = ra.user_id
-      JOIN brands b ON b.id = ra.brand_id
-      JOIN processes p ON p.id = ra.process_id
-      WHERE ra.roster_version_id = ? AND ra.status != 'CANCELLED'
-    `, [versionId]);
+    // 1. Fetch active assignments for this version
+    const assignmentDocs = await RosterAssignment.find({
+      rosterVersionId: versionId,
+      status: { $ne: 'CANCELLED' }
+    }).lean();
 
-    // 2. Fetch input data for this period
-    const inputData = rosterInputService.fetchInputData({
+    const normalizedAssignments = assignmentDocs.map((a) => ({
+      id: a._id.toString(),
+      user_id: a.userId.toString(),
+      brand_id: a.brandId.toString(),
+      process_id: a.processId.toString(),
+      date: a.date
+    }));
+
+    // 2. Fetch input data
+    const inputData = await rosterInputService.fetchInputData({
       month: roster.month,
       year: roster.year,
       scope: roster.scope,
-      scopeId: roster.scope_id
+      scopeId: roster.scopeId
     });
 
     // 3. Operating requirements
@@ -60,15 +56,9 @@ export const rosterValidationService = {
       calendarOverrides: inputData.calendarOverrides
     });
 
-    // 4. Run conflict audit
+    // 4. Conflict audit
     const conflictReport = rosterConflictService.detectConflicts({
-      assignments: assignments.map(a => ({
-        id: a.id,
-        user_id: a.user_id,
-        brand_id: a.brand_id,
-        process_id: a.process_id,
-        date: a.date
-      })),
+      assignments: normalizedAssignments,
       requirements,
       employees: inputData.employees,
       employeeAssignments: inputData.employeeAssignments,
@@ -79,210 +69,175 @@ export const rosterValidationService = {
       availabilityRestrictions: inputData.availabilityRestrictions
     });
 
-    // 5. Analyze coverage gaps
+    // 5. Coverage analysis
     const coverageReport = coverageAnalysisService.analyzeCoverage({
       requirements,
-      assignments: assignments.map(a => ({
-        user_id: a.user_id,
-        brand_id: a.brand_id,
-        process_id: a.process_id,
-        date: a.date
-      })),
+      assignments: normalizedAssignments,
       brandProcesses: inputData.brandProcesses,
       employees: inputData.employees
     });
 
-    // 6. Persist updated conflicts and gaps in database
-    query.transaction(() => {
-      // Clear existing gaps & conflicts for this version
-      query.run('DELETE FROM roster_coverage_gaps WHERE roster_version_id = ?', [versionId]);
-      query.run('DELETE FROM roster_conflicts WHERE roster_version_id = ?', [versionId]);
+    // 6. Persist atomically with replica-set transaction
+    const session = await mongoose.startSession();
+    try {
+      await session.withTransaction(async () => {
+        await CoverageGap.deleteMany({ rosterVersionId: versionId }, { session });
+        await RosterConflict.deleteMany({ rosterVersionId: versionId }, { session });
 
-      // Re-insert gaps
-      for (const g of coverageReport.gaps) {
-        query.run(`
-          INSERT INTO roster_coverage_gaps (
-            roster_id, roster_version_id, date, brand_id, process_id,
-            required_staffing, assigned_staffing, shortage, reason, recommendation
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `, [
-          rosterId,
-          versionId,
-          g.date,
-          g.brandId,
-          g.processId,
-          g.requiredStaffing,
-          g.assignedStaffing,
-          g.shortage,
-          g.reason,
-          g.recommendation
-        ]);
-      }
+        if (coverageReport.gaps.length > 0) {
+          await CoverageGap.insertMany(
+            coverageReport.gaps.map((g) => ({
+              rosterId,
+              rosterVersionId: versionId,
+              date: g.date,
+              brandId: g.brandId,
+              processId: g.processId,
+              requiredStaffing: g.requiredStaffing,
+              assignedStaffing: g.assignedStaffing,
+              shortage: g.shortage,
+              reason: g.reason,
+              recommendation: g.recommendation
+            })),
+            { session }
+          );
+        }
 
-      // Re-insert conflicts
-      for (const c of conflictReport.conflicts) {
-        query.run(`
-          INSERT INTO roster_conflicts (
-            roster_id, roster_version_id, date, user_id, conflict_type, severity, description
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        `, [
-          rosterId,
-          versionId,
-          c.date,
-          c.userId || null,
-          c.conflictType,
-          c.severity,
-          c.description
-        ]);
-      }
+        if (conflictReport.conflicts.length > 0) {
+          await RosterConflict.insertMany(
+            conflictReport.conflicts.map((c) => ({
+              rosterId,
+              rosterVersionId: versionId,
+              date: c.date,
+              userId: c.userId || null,
+              brandId: c.brandId || null,
+              processId: c.processId || null,
+              conflictType: c.conflictType,
+              severity: c.severity,
+              description: c.description
+            })),
+            { session }
+          );
+        }
 
-      // Update version status and summary
-      const status = conflictReport.isValidForPublish ? 'VALIDATED' : 'DRAFT';
-      const summaryPayload = {
-        ...coverageReport.summary,
-        hardViolationCount: conflictReport.hardViolationCount,
-        warningCount: conflictReport.warningCount,
-        lastValidatedAt: new Date().toISOString()
-      };
+        const nextStatus = conflictReport.isValidForPublish ? 'VALIDATED' : 'DRAFT';
+        const summaryPayload = {
+          ...coverageReport.summary,
+          hardViolationCount: conflictReport.hardViolationCount,
+          warningCount: conflictReport.warningCount,
+          lastValidatedAt: new Date().toISOString()
+        };
 
-      query.run(`
-        UPDATE roster_versions 
-        SET status = ?, summary_json = ? 
-        WHERE id = ?
-      `, [status, JSON.stringify(summaryPayload), versionId]);
+        await RosterVersion.updateOne(
+          { _id: versionId },
+          { $set: { status: nextStatus, summaryJson: summaryPayload } },
+          { session }
+        );
 
-      query.run(`
-        UPDATE rosters 
-        SET status = ?, updated_at = CURRENT_TIMESTAMP 
-        WHERE id = ? AND status != 'PUBLISHED'
-      `, [status, rosterId]);
-    });
+        await Roster.updateOne(
+          { _id: rosterId, status: { $ne: 'PUBLISHED' } },
+          { $set: { status: nextStatus } },
+          { session }
+        );
+      });
+    } finally {
+      await session.endSession();
+    }
 
     return {
       success: true,
       isValidForPublish: conflictReport.isValidForPublish,
       conflictReport,
       coverageReport,
-      assignmentsCount: assignments.length
+      assignmentsCount: assignmentDocs.length
     };
   },
 
   /**
-   * Publish a validated roster version
-   * Hard Constraint Check: Roster CANNOT be published if hard constraint violations exist!
+   * Publish a validated roster version (hard constraint check enforced)
    */
-  publishVersion: ({ rosterId, versionId, publishedBy, notes = '' }) => {
-    const roster = query.get('SELECT * FROM rosters WHERE id = ?', [rosterId]);
+  publishVersion: async ({ rosterId, versionId, publishedBy, notes = '' }) => {
+    const roster = await Roster.findById(rosterId).lean();
     if (!roster) throw new Error('Roster not found.');
 
-    const version = query.get('SELECT * FROM roster_versions WHERE id = ? AND roster_id = ?', [versionId, rosterId]);
+    const version = await RosterVersion.findOne({ _id: versionId, rosterId }).lean();
     if (!version) throw new Error('Roster version not found.');
 
-    // 1. Run live validation to ensure zero hard constraint violations
-    const validation = rosterValidationService.validateVersion({ rosterId, versionId });
+    const validation = await rosterValidationService.validateVersion({ rosterId, versionId });
     if (!validation.isValidForPublish) {
-      const violations = validation.conflictReport.hardViolations.map(v => v.description).join('; ');
-      throw new Error(`Cannot publish roster: ${validation.conflictReport.hardViolationCount} critical violation(s) detected: ${violations}`);
+      const violations = validation.conflictReport.hardViolations.map((v) => v.description).join('; ');
+      throw new Error(
+        `Cannot publish roster: ${validation.conflictReport.hardViolationCount} critical violation(s) detected: ${violations}`
+      );
     }
 
-    // 2. Fetch assignments to sync into published roster_schedules
-    const assignments = query.all(`
-      SELECT * FROM roster_assignments 
-      WHERE roster_version_id = ? AND status != 'CANCELLED'
-    `, [versionId]);
+    const publishedAt = new Date();
+    const session = await mongoose.startSession();
+    try {
+      await session.withTransaction(async () => {
+        await RosterVersion.updateMany(
+          { rosterId, status: 'PUBLISHED' },
+          { $set: { status: 'SUPERSEDED' } },
+          { session }
+        );
 
-    query.transaction(() => {
-      // Mark any other published version of this roster as SUPERSEDED
-      query.run(`
-        UPDATE roster_versions 
-        SET status = 'SUPERSEDED' 
-        WHERE roster_id = ? AND status = 'PUBLISHED'
-      `, [rosterId]);
+        await RosterVersion.updateOne(
+          { _id: versionId },
+          { $set: { status: 'PUBLISHED' } },
+          { session }
+        );
 
-      // Set this version to PUBLISHED
-      query.run(`
-        UPDATE roster_versions 
-        SET status = 'PUBLISHED' 
-        WHERE id = ?
-      `, [versionId]);
+        await Roster.updateOne(
+          { _id: rosterId },
+          { $set: { status: 'PUBLISHED', publishedBy, publishedAt } },
+          { session }
+        );
+      });
+    } finally {
+      await session.endSession();
+    }
 
-      // Update Roster status
-      query.run(`
-        UPDATE rosters 
-        SET status = 'PUBLISHED', published_by = ?, published_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP 
-        WHERE id = ?
-      `, [publishedBy, rosterId]);
-
-      // Optional Publication History
-      try {
-        query.run(`
-          INSERT INTO roster_publication_history (
-            roster_id, version_number, published_by, notes
-          ) VALUES (?, ?, ?, ?)
-        `, [rosterId, version.version_number, publishedBy, notes || 'Published by Administrator']);
-      } catch (e) {
-        // Ignored if optional publication history table is removed
-      }
-
-      // Synchronize into roster_schedules for legacy views and employee dashboards
-      // First remove existing published schedules for this month and scope
-      query.run('DELETE FROM roster_schedules WHERE month = ?', [roster.month]);
-
-      for (const a of assignments) {
-        query.run(`
-          INSERT INTO roster_schedules (
-            month, user_id, pod_id, brand_id, process_id, date, shift_type, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PUBLISHED')
-        `, [
-          roster.month,
-          a.user_id,
-          a.pod_id || 1,
-          a.brand_id,
-          a.process_id,
-          a.date,
-          a.shift_type || 'GENERAL'
-        ]);
-      }
-    });
-
-    logAuditEvent(
+    await logAuditEvent(
       publishedBy,
       'PUBLISH_ROSTER',
       'ROSTER',
       rosterId,
-      `Published Monthly Roster #${rosterId} (v${version.version_number}) for ${roster.month}.`,
+      `Published Monthly Roster #${rosterId} (v${version.versionNumber}) for ${roster.month}.`,
       'VALIDATED',
       'PUBLISHED',
       notes || 'Official publication by Administrator'
     );
 
-    notificationService.createNotification({
-      role: 'ALL',
-      type: 'ROSTER_PUBLISHED',
-      title: `Official Roster Published: ${roster.month}`,
-      message: `The official work schedule for ${roster.month} (v${version.version_number}) is now published and active.`,
-      link: '/admin?tab=roster',
-      metadata: { rosterId, versionNumber: version.version_number }
-    });
+    try {
+      notificationService.createNotification({
+        role: 'ALL',
+        type: 'ROSTER_PUBLISHED',
+        title: `Official Roster Published: ${roster.month}`,
+        message: `The official work schedule for ${roster.month} (v${version.versionNumber}) is now published and active.`,
+        link: '/admin?tab=roster',
+        metadata: { rosterId, versionNumber: version.versionNumber }
+      });
+    } catch {
+      // Non-blocking during phased migration
+    }
 
     return {
       success: true,
-      message: `Roster #${rosterId} (version ${version.version_number}) published successfully.`,
-      rosterId,
-      versionId,
-      versionNumber: version.version_number,
-      publishedAt: new Date().toISOString()
+      message: `Roster #${rosterId} (version ${version.versionNumber}) published successfully.`,
+      rosterId: rosterId.toString(),
+      versionId: versionId.toString(),
+      versionNumber: version.versionNumber,
+      publishedAt: publishedAt.toISOString()
     };
   },
 
   /**
    * Manual modifications (Add, Swap, or Remove an assignment)
    */
-  modifyAssignment: ({
+  modifyAssignment: async ({
     rosterId,
     versionId,
     assignmentId = null,
-    action, // 'ADD', 'REPLACE', 'REMOVE'
+    action,
     userId,
     brandId,
     processId,
@@ -290,129 +245,176 @@ export const rosterValidationService = {
     modifiedBy,
     reason = 'Supervisor shift adjustment'
   }) => {
-    const version = query.get('SELECT * FROM roster_versions WHERE id = ? AND roster_id = ?', [versionId, rosterId]);
+    const version = await RosterVersion.findOne({ _id: versionId, rosterId }).lean();
     if (!version) throw new Error('Roster version not found.');
 
     if (version.status === 'PUBLISHED') {
-      throw new Error('Cannot directly modify a PUBLISHED roster. Please trigger a regeneration to create a new draft version.');
+      throw new Error(
+        'Cannot directly modify a PUBLISHED roster. Please trigger a regeneration to create a new draft version.'
+      );
     }
 
-    if (action === 'REMOVE') {
-      if (!assignmentId) throw new Error('assignmentId is required to remove an assignment.');
-      const current = query.get('SELECT * FROM roster_assignments WHERE id = ?', [assignmentId]);
-      query.run('DELETE FROM roster_assignments WHERE id = ? AND roster_version_id = ?', [assignmentId, versionId]);
-      if (current?.user_id && !userId) {
-        userId = current.user_id;
-      }
-    } else if (action === 'ADD') {
-      if (!userId || !brandId || !processId || !date) {
-        throw new Error('userId, brandId, processId, and date are required to add an assignment.');
-      }
+    let affectedUserId = userId || null;
 
-      // Check double booking
-      const existing = query.get(`
-        SELECT id FROM roster_assignments 
-        WHERE roster_version_id = ? AND user_id = ? AND date = ? AND status != 'CANCELLED'
-      `, [versionId, userId, date]);
+    try {
+      if (action === 'REMOVE') {
+        if (!assignmentId) throw new Error('assignmentId is required to remove an assignment.');
+        const current = await RosterAssignment.findById(assignmentId).lean();
+        await RosterAssignment.deleteOne({ _id: assignmentId, rosterVersionId: versionId });
+        if (current?.userId && !affectedUserId) {
+          affectedUserId = current.userId.toString();
+        }
+      } else if (action === 'ADD') {
+        if (!userId || !brandId || !processId || !date) {
+          throw new Error('userId, brandId, processId, and date are required to add an assignment.');
+        }
 
-      if (existing) {
-        throw new Error('Double booking prevented: Employee is already assigned to work on this date.');
-      }
-
-      // Check pod for user
-      const userPod = query.get('SELECT pod_id FROM pod_memberships WHERE user_id = ? LIMIT 1', [userId]);
-
-      query.run(`
-        INSERT INTO roster_assignments (
-          roster_id, roster_version_id, user_id, brand_id, process_id, pod_id,
-          date, shift_type, start_time, end_time, source, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'GENERAL', '09:00', '18:00', 'MANUAL_ADD', 'ASSIGNED')
-      `, [rosterId, versionId, userId, brandId, processId, userPod?.pod_id || null, date]);
-    } else if (action === 'REPLACE') {
-      // If assignmentId is missing but we have brand, process, user, and date (e.g., clicking on an unassigned gap/slot),
-      // seamlessly treat as an assignment addition
-      if (!assignmentId && userId && brandId && processId && date) {
-        const existing = query.get(`
-          SELECT id FROM roster_assignments 
-          WHERE roster_version_id = ? AND user_id = ? AND date = ? AND status != 'CANCELLED'
-        `, [versionId, userId, date]);
-
+        const existing = await RosterAssignment.exists({
+          rosterVersionId: versionId,
+          userId,
+          date,
+          status: { $ne: 'CANCELLED' }
+        });
         if (existing) {
-          throw new Error('Double booking prevented: Selected employee is already assigned to work on this date.');
+          const dupErr = new Error('Double booking prevented: Employee is already assigned to work on this date.');
+          dupErr.statusCode = 409;
+          throw dupErr;
         }
 
-        const userPod = query.get('SELECT pod_id FROM pod_memberships WHERE user_id = ? LIMIT 1', [userId]);
-
-        query.run(`
-          INSERT INTO roster_assignments (
-            roster_id, roster_version_id, user_id, brand_id, process_id, pod_id,
-            date, shift_type, start_time, end_time, source, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'GENERAL', '09:00', '18:00', 'MANUAL_ADD', 'ASSIGNED')
-        `, [rosterId, versionId, userId, brandId, processId, userPod?.pod_id || null, date]);
-      } else {
-        if (!userId) {
-          throw new Error('A valid employee must be selected for assignment.');
-        }
-
-        const current = assignmentId ? query.get('SELECT * FROM roster_assignments WHERE id = ?', [assignmentId]) : null;
-        if (!current) {
-          if (!brandId || !processId || !date) {
-            throw new Error('assignmentId and new userId are required to replace an assigned employee.');
+        const membership = await PodMembership.findOne({ userId }).select('podId').lean();
+        await RosterAssignment.create({
+          rosterId,
+          rosterVersionId: versionId,
+          userId,
+          brandId,
+          processId,
+          podId: membership?.podId || null,
+          date,
+          shiftType: 'GENERAL',
+          startTime: '09:00',
+          endTime: '18:00',
+          source: 'MANUAL_ADD',
+          status: 'ASSIGNED'
+        });
+      } else if (action === 'REPLACE') {
+        if (!assignmentId && userId && brandId && processId && date) {
+          const existing = await RosterAssignment.exists({
+            rosterVersionId: versionId,
+            userId,
+            date,
+            status: { $ne: 'CANCELLED' }
+          });
+          if (existing) {
+            const dupErr = new Error(
+              'Double booking prevented: Selected employee is already assigned to work on this date.'
+            );
+            dupErr.statusCode = 409;
+            throw dupErr;
           }
-          const userPod = query.get('SELECT pod_id FROM pod_memberships WHERE user_id = ? LIMIT 1', [userId]);
-          query.run(`
-            INSERT INTO roster_assignments (
-              roster_id, roster_version_id, user_id, brand_id, process_id, pod_id,
-              date, shift_type, start_time, end_time, source, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'GENERAL', '09:00', '18:00', 'MANUAL_ADD', 'ASSIGNED')
-          `, [rosterId, versionId, userId, brandId, processId, userPod?.pod_id || null, date]);
+
+          const membership = await PodMembership.findOne({ userId }).select('podId').lean();
+          await RosterAssignment.create({
+            rosterId,
+            rosterVersionId: versionId,
+            userId,
+            brandId,
+            processId,
+            podId: membership?.podId || null,
+            date,
+            shiftType: 'GENERAL',
+            startTime: '09:00',
+            endTime: '18:00',
+            source: 'MANUAL_ADD',
+            status: 'ASSIGNED'
+          });
         } else {
-          const activeVersionId = versionId || current.roster_version_id;
-
-          // Check double booking for new user on that date
-          const doubleCheck = query.get(`
-            SELECT id FROM roster_assignments 
-            WHERE roster_version_id = ? AND user_id = ? AND date = ? AND id != ? AND status != 'CANCELLED'
-          `, [activeVersionId, userId, current.date, assignmentId]);
-
-          if (doubleCheck) {
-            throw new Error('Double booking prevented: Target replacement employee is already assigned on this date.');
+          if (!userId) {
+            throw new Error('A valid employee must be selected for assignment.');
           }
 
-          const userPod = query.get('SELECT pod_id FROM pod_memberships WHERE user_id = ? LIMIT 1', [userId]);
+          const current = assignmentId ? await RosterAssignment.findById(assignmentId) : null;
+          if (!current) {
+            if (!brandId || !processId || !date) {
+              throw new Error('assignmentId and new userId are required to replace an assigned employee.');
+            }
+            const membership = await PodMembership.findOne({ userId }).select('podId').lean();
+            await RosterAssignment.create({
+              rosterId,
+              rosterVersionId: versionId,
+              userId,
+              brandId,
+              processId,
+              podId: membership?.podId || null,
+              date,
+              shiftType: 'GENERAL',
+              startTime: '09:00',
+              endTime: '18:00',
+              source: 'MANUAL_ADD',
+              status: 'ASSIGNED'
+            });
+          } else {
+            const activeVersionId = versionId || current.rosterVersionId;
+            const doubleCheck = await RosterAssignment.exists({
+              rosterVersionId: activeVersionId,
+              userId,
+              date: current.date,
+              _id: { $ne: assignmentId },
+              status: { $ne: 'CANCELLED' }
+            });
+            if (doubleCheck) {
+              const dupErr = new Error(
+                'Double booking prevented: Target replacement employee is already assigned on this date.'
+              );
+              dupErr.statusCode = 409;
+              throw dupErr;
+            }
 
-          query.run(`
-            UPDATE roster_assignments 
-            SET user_id = ?, pod_id = ?, source = 'MANUAL_SWAP', status = 'ASSIGNED', updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-          `, [userId, userPod?.pod_id || null, assignmentId]);
+            const membership = await PodMembership.findOne({ userId }).select('podId').lean();
+            current.userId = userId;
+            current.podId = membership?.podId || null;
+            current.source = 'MANUAL_SWAP';
+            current.status = 'ASSIGNED';
+            await current.save();
+          }
         }
       }
+    } catch (err) {
+      if (err && err.code === 11000) {
+        const dupErr = new Error(
+          'Double booking prevented: Employee is already assigned to work on this date.'
+        );
+        dupErr.statusCode = 409;
+        throw dupErr;
+      }
+      throw err;
     }
 
-    // Re-run validation to immediately refresh conflicts and coverage gaps
-    const revalidation = rosterValidationService.validateVersion({ rosterId, versionId });
+    const revalidation = await rosterValidationService.validateVersion({ rosterId, versionId });
 
-    logAuditEvent(
+    await logAuditEvent(
       modifiedBy,
       'MODIFY_ASSIGNMENT',
       'ROSTER_ASSIGNMENT',
       assignmentId,
-      `Manual assignment edit (${action}) applied to Roster #${rosterId} (v${version.version_number}).`,
+      `Manual assignment edit (${action}) applied to Roster #${rosterId} (v${version.versionNumber}).`,
       action === 'REPLACE' ? 'REASSIGNED' : action,
-      userId ? `User #${userId}` : 'UNASSIGNED',
+      affectedUserId ? `User #${affectedUserId}` : 'UNASSIGNED',
       reason || 'Supervisor shift adjustment'
     );
 
-    if (userId) {
-      notificationService.createNotification({
-        userId,
-        type: 'ASSIGNMENT_CHANGED',
-        title: 'Shift Assignment Updated',
-        message: `Your roster shift has been updated (${action}) for roster #${rosterId}.`,
-        link: '/employee?tab=roster',
-        metadata: { rosterId, versionId, assignmentId, action }
-      });
+    if (affectedUserId) {
+      try {
+        notificationService.createNotification({
+          userId: affectedUserId,
+          type: 'ASSIGNMENT_CHANGED',
+          title: 'Shift Assignment Updated',
+          message: `Your roster shift has been updated (${action}) for roster #${rosterId}.`,
+          link: '/employee?tab=roster',
+          metadata: { rosterId, versionId, assignmentId, action }
+        });
+      } catch {
+        // Non-blocking during phased migration
+      }
     }
 
     return {
@@ -422,4 +424,3 @@ export const rosterValidationService = {
     };
   }
 };
-

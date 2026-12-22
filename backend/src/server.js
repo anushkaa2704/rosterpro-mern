@@ -1,8 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import { config } from './config/index.js';
-import { initSchema, query, getActiveEngine } from './database/db.js';
-import { seedDatabase } from './database/seed.js';
+import { connectDB, getMongoStatus } from './config/mongodb.js';
 
 import authRoutes from './routes/authRoutes.js';
 import adminRoutes from './routes/adminRoutes.js';
@@ -27,17 +26,11 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-// Initialize Database on Startup
-initSchema();
+// Connect to MongoDB Atlas (Primary Database)
 try {
-  const usersCount = query.get('SELECT COUNT(*) as c FROM users').c;
-  if (usersCount === 0) {
-    console.log('[Server] Empty database detected. Running initial seed...');
-    seedDatabase();
-  }
+  await connectDB();
 } catch (err) {
-  console.log('[Server] Database initialization check:', err.message);
-  seedDatabase();
+  console.error('[MongoDB] Connection failed:', err.message);
 }
 
 // Welcome Root Route
@@ -55,13 +48,14 @@ app.get('/api/health', (req, res) => {
   res.json({
     status: 'ONLINE',
     system: 'RosterPro RBAC & Operations Backend',
-    database: getActiveEngine() === 'mysql' ? 'MySQL 8 (Active Pool)' : 'SQLite (Active WAL)',
+    database: 'MongoDB Atlas',
+    mongodb: getMongoStatus(),
     version: '1.0.0',
     timestamp: new Date().toISOString()
   });
 });
 
-// Mount Role-Specific & Authentication API Routes
+// Mount API Routes
 app.use('/api/auth', authRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/pod-lead', podLeadRoutes);
@@ -105,4 +99,3 @@ if (process.env.NODE_ENV !== 'test') {
 }
 
 export default app;
-

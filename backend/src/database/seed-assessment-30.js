@@ -2,7 +2,7 @@ import { db, query } from './db.js';
 import bcrypt from 'bcryptjs';
 
 export function seedAssessmentData() {
-  console.log('[Seed 30] Initializing the official Datastraw Assessment 30-person workforce dataset...');
+  console.log('[Seed 30] Initializing the 30-person multi-brand D2C customer operations dataset...');
 
   try {
     query.run('SET FOREIGN_KEY_CHECKS = 0;');

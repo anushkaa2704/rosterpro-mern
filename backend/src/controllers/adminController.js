@@ -1,16 +1,41 @@
 import bcrypt from 'bcryptjs';
-import { db, query } from '../database/db.js';
+import mongoose from 'mongoose';
+import {
+  User,
+  Pod,
+  PodMembership,
+  Brand,
+  Process,
+  BrandProcess,
+  EmployeeAssignment,
+  RosterAssignment,
+  CoverageGap,
+  RosterConflict,
+  CalendarHoliday,
+  WeeklyOff,
+  CompOff,
+  AvailabilityRestriction,
+  LeaveRequest,
+  EmployeeLeaveBalance,
+  AuditLog
+} from '../models/index.js';
 import { logAuditEvent } from '../middleware/rbac.js';
 import { analyticsService } from '../services/roster/analyticsService.js';
-import { resetToCleanSlate } from '../database/clean-slate.js';
+import { seedMongoDB } from '../database/seed.js';
+
+const ROLE_ID_TO_NAME = {
+  1: 'ADMIN',
+  2: 'POD_LEAD',
+  3: 'EMPLOYEE'
+};
 
 export const adminController = {
   /**
    * Organization-wide Dashboard Metrics (Phase 6 Live DB-Driven KPIs)
    */
-  getMetrics: (req, res) => {
+  getMetrics: async (req, res) => {
     try {
-      const kpis = analyticsService.getOperationalKPIs({ role: 'ADMIN' });
+      const kpis = await analyticsService.getOperationalKPIs({ role: 'ADMIN' });
       return res.json({
         success: true,
         metrics: {
@@ -34,14 +59,14 @@ export const adminController = {
   },
 
   /**
-   * Organization-wide Visual Analytics & Workforce Insights (Phase 6)
+   * Organization-wide Visual Analytics & Workforce Insights
    */
-  getAnalytics: (req, res) => {
+  getAnalytics: async (req, res) => {
     try {
       const { rosterId, versionId } = req.query;
-      const analytics = analyticsService.getRosterAnalytics({
-        rosterId: rosterId ? parseInt(rosterId, 10) : null,
-        versionId: versionId ? parseInt(versionId, 10) : null
+      const analytics = await analyticsService.getRosterAnalytics({
+        rosterId: rosterId && mongoose.Types.ObjectId.isValid(rosterId) ? rosterId : null,
+        versionId: versionId && mongoose.Types.ObjectId.isValid(versionId) ? versionId : null
       });
       return res.json({ success: true, analytics });
     } catch (error) {
@@ -51,34 +76,63 @@ export const adminController = {
   },
 
   /**
-   * List All Employees
+   * List All Employees (MongoDB)
    */
-  getEmployees: (req, res) => {
+  getEmployees: async (req, res) => {
     try {
-      const employees = query.all(`
-        SELECT 
-          u.id, 
-          u.name, 
-          u.email, 
-          u.phone,
-          u.is_active, 
-          u.created_at,
-          r.name AS role,
-          p.id AS pod_id,
-          p.name AS pod_name,
-          pm.is_lead,
-          GROUP_CONCAT(DISTINCT b.name) as assigned_brands,
-          GROUP_CONCAT(DISTINCT pr.code) as assigned_processes
-        FROM users u
-        JOIN roles r ON u.role_id = r.id
-        LEFT JOIN pod_memberships pm ON u.id = pm.user_id
-        LEFT JOIN pods p ON pm.pod_id = p.id
-        LEFT JOIN employee_assignments ea ON u.id = ea.user_id
-        LEFT JOIN brands b ON ea.brand_id = b.id
-        LEFT JOIN processes pr ON ea.process_id = pr.id
-        GROUP BY u.id
-        ORDER BY u.role_id ASC, u.name ASC
-      `);
+      const userDocs = await User.find({}).lean();
+      const userIds = userDocs.map((u) => u._id);
+
+      const [memberships, assignments] = await Promise.all([
+        userIds.length
+          ? PodMembership.find({ userId: { $in: userIds } })
+              .populate('podId', 'name')
+              .lean()
+          : [],
+        userIds.length
+          ? EmployeeAssignment.find({ userId: { $in: userIds } })
+              .populate('brandId', 'name')
+              .populate('processId', 'code')
+              .lean()
+          : []
+      ]);
+
+      const membershipMap = new Map(memberships.map((m) => [m.userId.toString(), m]));
+      const assignmentMap = new Map();
+      for (const a of assignments) {
+        const key = a.userId.toString();
+        const entry = assignmentMap.get(key) || { brands: new Set(), processes: new Set() };
+        if (a.brandId?.name) entry.brands.add(a.brandId.name);
+        if (a.processId?.code) entry.processes.add(a.processId.code);
+        assignmentMap.set(key, entry);
+      }
+
+      const roleOrder = { ADMIN: 1, POD_LEAD: 2, EMPLOYEE: 3 };
+      const employees = userDocs
+        .map((u) => {
+          const key = u._id.toString();
+          const m = membershipMap.get(key);
+          const a = assignmentMap.get(key);
+          return {
+            id: key,
+            employee_id: u.employeeId || null,
+            name: u.name,
+            email: u.email,
+            phone: u.phone || null,
+            is_active: Boolean(u.isActive),
+            created_at: u.createdAt,
+            role: u.role,
+            pod_id: m?.podId?._id?.toString() || (u.podId ? u.podId.toString() : null),
+            pod_name: m?.podId?.name || null,
+            is_lead: Boolean(m?.isLead || u.isLead),
+            assigned_brands: a && a.brands.size ? Array.from(a.brands).join(',') : null,
+            assigned_processes: a && a.processes.size ? Array.from(a.processes).join(',') : null
+          };
+        })
+        .sort((a, b) => {
+          const rDiff = (roleOrder[a.role] || 9) - (roleOrder[b.role] || 9);
+          return rDiff !== 0 ? rDiff : a.name.localeCompare(b.name);
+        });
 
       return res.json({ success: true, employees });
     } catch (error) {
@@ -88,59 +142,75 @@ export const adminController = {
   },
 
   /**
-   * Create New Employee
+   * Create New Employee (MongoDB)
    */
-  createEmployee: (req, res) => {
+  createEmployee: async (req, res) => {
     try {
-      const { name, email, password, roleId, podId, brandId, processId } = req.body;
+      const { name, email, password, role, roleId, podId, brandId, processId } = req.body;
 
       if (!name || !email || !password) {
         return res.status(400).json({ success: false, message: 'Name, email and password are required.' });
       }
 
-      const existing = query.get('SELECT id FROM users WHERE LOWER(email) = LOWER(?)', [email.trim()]);
+      const normalizedEmail = email.trim().toLowerCase();
+      const existing = await User.exists({ email: normalizedEmail });
       if (existing) {
         return res.status(400).json({ success: false, message: 'An employee with this email already exists.' });
       }
 
-      const salt = bcrypt.genSaltSync(10);
-      const hash = bcrypt.hashSync(password, salt);
+      const hash = await bcrypt.hash(password, 10);
+      const targetRole = role && ['ADMIN', 'POD_LEAD', 'EMPLOYEE'].includes(role)
+        ? role
+        : ROLE_ID_TO_NAME[parseInt(roleId, 10)] || 'EMPLOYEE';
+      const isLead = targetRole === 'POD_LEAD';
 
-      const targetRoleId = roleId ? parseInt(roleId, 10) : 3; // Default EMPLOYEE
+      const newUser = await User.create({
+        name: name.trim(),
+        email: normalizedEmail,
+        passwordHash: hash,
+        role: targetRole,
+        podId: podId && mongoose.Types.ObjectId.isValid(podId) ? podId : null,
+        isLead,
+        isActive: true,
+        status: 'ACTIVE'
+      });
 
-      const result = query.run(`
-        INSERT INTO users (name, email, password_hash, role_id, is_active)
-        VALUES (?, ?, ?, ?, 1)
-      `, [name.trim(), email.trim(), hash, targetRoleId]);
+      const newUserId = newUser._id.toString();
 
-      const newUserId = result.lastInsertRowid;
-
-      // Assign to Pod if provided
-      if (podId) {
-        const isLead = targetRoleId === 2 ? 1 : 0;
-        query.run(`
-          INSERT INTO pod_memberships (pod_id, user_id, is_lead)
-          VALUES (?, ?, ?)
-        `, [podId, newUserId, isLead]);
-
+      if (podId && mongoose.Types.ObjectId.isValid(podId)) {
+        await PodMembership.create({
+          podId,
+          userId: newUser._id,
+          isLead
+        });
         if (isLead) {
-          query.run('UPDATE pods SET lead_id = ? WHERE id = ?', [newUserId, podId]);
+          await Pod.updateOne({ _id: podId }, { $set: { leadId: newUser._id } });
         }
       }
 
-      // Assign Brand & Process if provided
-      if (brandId && processId) {
-        const procExists = query.get('SELECT id FROM processes WHERE id = ?', [processId]);
-        const validProcId = procExists ? procExists.id : query.get('SELECT id FROM processes LIMIT 1')?.id;
+      if (brandId && processId && mongoose.Types.ObjectId.isValid(brandId)) {
+        let validProcId = null;
+        if (mongoose.Types.ObjectId.isValid(processId)) {
+          const exists = await Process.findById(processId).select('_id').lean();
+          validProcId = exists?._id || null;
+        }
+        if (!validProcId) {
+          const first = await Process.findOne({}).select('_id').lean();
+          validProcId = first?._id || null;
+        }
         if (validProcId) {
-          query.run(`
-            INSERT INTO employee_assignments (user_id, brand_id, process_id, assignment_type, is_primary)
-            VALUES (?, ?, ?, 'DEDICATED', 1)
-          `, [newUserId, brandId, validProcId]);
+          await EmployeeAssignment.create({
+            userId: newUser._id,
+            brandId,
+            processId: validProcId,
+            assignmentType: 'DEDICATED',
+            isPrimary: true,
+            status: 'ACTIVE'
+          });
         }
       }
 
-      logAuditEvent(req.user.id, 'CREATE_USER', 'USERS', newUserId, `Admin created user ${email} with role ID ${targetRoleId}`);
+      await logAuditEvent(req.user.id, 'CREATE_USER', 'USERS', newUserId, `Admin created user ${normalizedEmail} with role ${targetRole}`);
 
       return res.status(201).json({
         success: true,
@@ -148,74 +218,95 @@ export const adminController = {
         employeeId: newUserId
       });
     } catch (error) {
+      if (error.code === 11000) {
+        return res.status(400).json({ success: false, message: 'An employee with this email already exists.' });
+      }
       console.error('[CreateEmployee Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to create employee.' });
     }
   },
 
   /**
-   * Update Employee Account or Toggle Active Status
+   * Update Employee Account or Toggle Active Status (MongoDB)
    */
-  updateEmployee: (req, res) => {
+  updateEmployee: async (req, res) => {
     try {
       const { id } = req.params;
-      const { name, email, isActive, roleId, podId } = req.body;
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        return res.status(400).json({ success: false, message: 'Invalid employee ID.' });
+      }
 
-      const user = query.get('SELECT * FROM users WHERE id = ?', [id]);
+      const { name, email, isActive, role, roleId, podId } = req.body;
+
+      const user = await User.findById(id);
       if (!user) {
         return res.status(404).json({ success: false, message: 'Employee not found.' });
       }
 
-      const updatedName = name !== undefined ? name.trim() : user.name;
-      const updatedEmail = email !== undefined ? email.trim() : user.email;
-      const updatedActive = isActive !== undefined ? (isActive ? 1 : 0) : user.is_active;
-      const updatedRoleId = roleId !== undefined ? parseInt(roleId, 10) : user.role_id;
+      if (name !== undefined) user.name = name.trim();
+      if (email !== undefined) user.email = email.trim().toLowerCase();
+      if (isActive !== undefined) {
+        user.isActive = Boolean(isActive);
+        user.status = user.isActive ? 'ACTIVE' : 'INACTIVE';
+      }
+      if (role !== undefined && ['ADMIN', 'POD_LEAD', 'EMPLOYEE'].includes(role)) {
+        user.role = role;
+      } else if (roleId !== undefined) {
+        user.role = ROLE_ID_TO_NAME[parseInt(roleId, 10)] || user.role;
+      }
 
-      query.run(`
-        UPDATE users
-        SET name = ?, email = ?, is_active = ?, role_id = ?, updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `, [updatedName, updatedEmail, updatedActive, updatedRoleId, id]);
-
-      // Update pod membership if provided
       if (podId !== undefined) {
-        query.run('DELETE FROM pod_memberships WHERE user_id = ?', [id]);
-        if (podId) {
-          const isLead = updatedRoleId === 2 ? 1 : 0;
-          query.run('INSERT INTO pod_memberships (pod_id, user_id, is_lead) VALUES (?, ?, ?)', [podId, id, isLead]);
+        await PodMembership.deleteMany({ userId: id });
+        if (podId && mongoose.Types.ObjectId.isValid(podId)) {
+          const isLead = user.role === 'POD_LEAD';
+          await PodMembership.create({ podId, userId: id, isLead });
+          user.podId = podId;
+          user.isLead = isLead;
+        } else {
+          user.podId = null;
+          user.isLead = false;
         }
       }
 
-      logAuditEvent(req.user.id, 'UPDATE_USER', 'USERS', id, `Admin updated user ${id} (Active: ${updatedActive})`);
+      await user.save();
+
+      await logAuditEvent(req.user.id, 'UPDATE_USER', 'USERS', id, `Admin updated user ${id} (Active: ${user.isActive})`);
 
       return res.json({ success: true, message: 'Employee updated successfully.' });
     } catch (error) {
+      if (error.code === 11000) {
+        return res.status(400).json({ success: false, message: 'Email is already in use.' });
+      }
       console.error('[UpdateEmployee Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to update employee.' });
     }
   },
 
   /**
-   * List All Pods with Leads & Member Counts
+   * List All Pods with Leads & Member Counts (MongoDB)
    */
-  getPods: (req, res) => {
+  getPods: async (req, res) => {
     try {
-      const pods = query.all(`
-        SELECT 
-          p.id, 
-          p.name, 
-          p.code, 
-          p.description,
-          p.created_at,
-          u.name AS lead_name,
-          u.email AS lead_email,
-          COUNT(pm.user_id) AS member_count
-        FROM pods p
-        LEFT JOIN users u ON p.lead_id = u.id
-        LEFT JOIN pod_memberships pm ON p.id = pm.pod_id
-        GROUP BY p.id
-        ORDER BY p.id ASC
-      `);
+      const [podDocs, memberCounts] = await Promise.all([
+        Pod.find({}).populate('leadId', 'name email').sort({ createdAt: 1 }).lean(),
+        PodMembership.aggregate([
+          { $group: { _id: '$podId', count: { $sum: 1 } } }
+        ])
+      ]);
+
+      const countMap = new Map(memberCounts.map((r) => [r._id.toString(), r.count]));
+
+      const pods = podDocs.map((p) => ({
+        id: p._id.toString(),
+        name: p.name,
+        code: p.code,
+        description: p.description || '',
+        created_at: p.createdAt,
+        lead_id: p.leadId?._id?.toString() || null,
+        lead_name: p.leadId?.name || null,
+        lead_email: p.leadId?.email || null,
+        member_count: countMap.get(p._id.toString()) || 0
+      }));
 
       return res.json({ success: true, pods });
     } catch (error) {
@@ -225,36 +316,53 @@ export const adminController = {
   },
 
   /**
-   * List All Brands & Calendars
+   * List All Brands & Calendars (MongoDB)
    */
-  getBrands: (req, res) => {
+  getBrands: async (req, res) => {
     try {
-      const brands = query.all(`
-        SELECT 
-          b.id, 
-          b.name, 
-          b.code, 
-          b.operating_calendar, 
-          b.allocation_type, 
-          b.sla_target,
-          b.description,
-          b.contact_email,
-          b.contact_phone,
-          b.status,
-          b.created_at,
-          b.updated_at,
-          (
-            SELECT COUNT(*) 
-            FROM brand_processes bp 
-            WHERE bp.brand_id = b.id AND bp.status = 'ACTIVE'
-          ) AS process_count,
-          COUNT(DISTINCT ea.user_id) as assigned_staff_count,
-          COUNT(DISTINCT ea.user_id) as assigned_employee_count
-        FROM brands b
-        LEFT JOIN employee_assignments ea ON b.id = ea.brand_id
-        GROUP BY b.id
-        ORDER BY b.name ASC
-      `);
+      const brandDocs = await Brand.find({}).sort({ name: 1 }).lean();
+      const brandIds = brandDocs.map((b) => b._id);
+
+      const [processCounts, staffCounts] = await Promise.all([
+        brandIds.length
+          ? BrandProcess.aggregate([
+              { $match: { brandId: { $in: brandIds }, status: 'ACTIVE' } },
+              { $group: { _id: '$brandId', count: { $sum: 1 } } }
+            ])
+          : [],
+        brandIds.length
+          ? EmployeeAssignment.aggregate([
+              { $match: { brandId: { $in: brandIds } } },
+              { $group: { _id: '$brandId', users: { $addToSet: '$userId' } } },
+              { $project: { count: { $size: '$users' } } }
+            ])
+          : []
+      ]);
+
+      const processCountMap = new Map(processCounts.map((r) => [r._id.toString(), r.count]));
+      const staffCountMap = new Map(staffCounts.map((r) => [r._id.toString(), r.count]));
+
+      const brands = brandDocs.map((b) => {
+        const key = b._id.toString();
+        const staffCount = staffCountMap.get(key) || 0;
+        return {
+          id: key,
+          name: b.name,
+          code: b.code,
+          operating_calendar: b.operatingCalendar,
+          allocation_type: b.allocationType,
+          sla_target: b.slaTarget,
+          description: b.description || '',
+          contact_email: b.contactEmail || null,
+          contact_phone: b.contactPhone || null,
+          status: b.status,
+          created_at: b.createdAt,
+          updated_at: b.updatedAt,
+          process_count: processCountMap.get(key) || 0,
+          assigned_staff_count: staffCount,
+          assigned_employee_count: staffCount
+        };
+      });
 
       return res.json({ success: true, brands });
     } catch (error) {
@@ -264,32 +372,45 @@ export const adminController = {
   },
 
   /**
-   * List All Organization Leave Requests
+   * List All Organization Leave Requests (MongoDB)
    */
-  getLeaveRequests: (req, res) => {
+  getLeaveRequests: async (req, res) => {
     try {
-      const leaves = query.all(`
-        SELECT 
-          lr.id,
-          lr.leave_type,
-          lr.start_date,
-          lr.end_date,
-          lr.reason,
-          lr.status,
-          lr.pod_lead_recommendation,
-          lr.review_notes,
-          lr.created_at,
-          u.id AS user_id,
-          u.name AS employee_name,
-          u.email AS employee_email,
-          p.name AS pod_name,
-          p.id AS pod_id
-        FROM leave_requests lr
-        JOIN users u ON lr.user_id = u.id
-        LEFT JOIN pod_memberships pm ON u.id = pm.user_id
-        LEFT JOIN pods p ON pm.pod_id = p.id
-        ORDER BY lr.created_at DESC
-      `);
+      const filter = {};
+      if (req.query.status && req.query.status !== 'ALL') {
+        filter.status = req.query.status.toUpperCase();
+      }
+      const docs = await LeaveRequest.find(filter)
+        .populate('userId', 'name email')
+        .sort({ createdAt: -1 })
+        .lean();
+
+      const uids = docs.filter((d) => d.userId).map((d) => d.userId._id);
+      const memberships = uids.length
+        ? await PodMembership.find({ userId: { $in: uids } }).populate('podId', 'name').lean()
+        : [];
+      const membershipMap = new Map(memberships.map((m) => [m.userId.toString(), m]));
+
+      const leaves = docs.map((lr) => {
+        const uid = lr.userId?._id?.toString() || null;
+        const m = uid ? membershipMap.get(uid) : null;
+        return {
+          id: lr._id.toString(),
+          leave_type: lr.leaveType,
+          start_date: lr.startDate,
+          end_date: lr.endDate,
+          reason: lr.reason,
+          status: lr.status,
+          pod_lead_recommendation: lr.podLeadRecommendation || null,
+          review_notes: lr.reviewNotes || lr.approvalComments || null,
+          created_at: lr.createdAt,
+          user_id: uid,
+          employee_name: lr.userId?.name || null,
+          employee_email: lr.userId?.email || null,
+          pod_id: m?.podId?._id?.toString() || null,
+          pod_name: m?.podId?.name || null
+        };
+      });
 
       return res.json({ success: true, leaves });
     } catch (error) {
@@ -299,39 +420,63 @@ export const adminController = {
   },
 
   /**
-   * Approve or Reject Leave Request
+   * Approve or Reject Leave Request (MongoDB)
    */
-  reviewLeaveRequest: (req, res) => {
+  reviewLeaveRequest: async (req, res) => {
     try {
       const { id } = req.params;
       const { status, reviewNotes } = req.body;
 
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        return res.status(400).json({ success: false, message: 'Invalid leave request ID.' });
+      }
       if (!['APPROVED', 'REJECTED'].includes(status)) {
         return res.status(400).json({ success: false, message: "Status must be 'APPROVED' or 'REJECTED'." });
       }
 
+      const leave = await LeaveRequest.findById(id);
+      if (!leave) {
+        return res.status(404).json({ success: false, message: 'Leave request not found.' });
+      }
+
+      const previousStatus = leave.status;
+      leave.status = status;
+      leave.approverId = req.user.id;
+      leave.reviewedBy = req.user.id;
+      leave.reviewNotes = reviewNotes || '';
+      leave.approvalComments = reviewNotes || '';
+      leave.reviewedAt = new Date();
+      await leave.save();
+
       if (status === 'APPROVED') {
-        const leave = query.get('SELECT * FROM leave_requests WHERE id = ?', [id]);
-        if (leave) {
-          const leaveYear = new Date(leave.start_date).getFullYear();
-          query.run(`
-            UPDATE employee_leave_balances
-            SET pending_days = MAX(0, pending_days - ?),
-                used_days = used_days + ?,
-                remaining_days = remaining_days - ?,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE user_id = ? AND leave_type = ? AND year = ?
-          `, [leave.duration_days, leave.duration_days, leave.duration_days, leave.user_id, leave.leave_type, leaveYear]);
+        try {
+          const leaveYear = parseInt(leave.startDate.slice(0, 4), 10) || new Date().getFullYear();
+          const bal = await EmployeeLeaveBalance.findOne({
+            userId: leave.userId,
+            leaveType: leave.leaveType,
+            year: leaveYear
+          });
+          if (bal) {
+            bal.pendingDays = Math.max(0, bal.pendingDays - leave.durationDays);
+            bal.usedDays += leave.durationDays;
+            bal.remainingDays = Math.max(0, bal.allocatedDays - bal.usedDays - bal.pendingDays);
+            await bal.save();
+          }
+        } catch {
+          // Non-blocking
         }
       }
 
-      query.run(`
-        UPDATE leave_requests
-        SET status = ?, approver_id = ?, reviewed_by = ?, review_notes = ?, approval_comments = ?, reviewed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `, [status, req.user.id, req.user.id, reviewNotes || '', reviewNotes || '', id]);
-
-      logAuditEvent(req.user.id, 'REVIEW_LEAVE', 'LEAVE_REQUESTS', id, `Admin set leave request #${id} to ${status}`);
+      await logAuditEvent(
+        req.user.id,
+        status === 'APPROVED' ? 'APPROVE_LEAVE' : 'REJECT_LEAVE',
+        'LEAVE',
+        id,
+        `Admin set leave request #${id} to ${status}`,
+        previousStatus,
+        status,
+        reviewNotes || null
+      );
 
       return res.json({ success: true, message: `Leave request ${status.toLowerCase()} successfully.` });
     } catch (error) {
@@ -341,43 +486,42 @@ export const adminController = {
   },
 
   /**
-   * Organization Full Roster Schedule View
+   * Organization Full Roster Schedule View (MongoDB)
    */
-  getRosterSchedule: (req, res) => {
+  getRosterSchedule: async (req, res) => {
     try {
       const month = req.query.month || '2026-11';
-      const podId = req.query.podId ? parseInt(req.query.podId, 10) : null;
-
-      let sql = `
-        SELECT 
-          rs.id,
-          rs.date,
-          rs.shift_type,
-          rs.status,
-          u.id AS user_id,
-          u.name AS employee_name,
-          u.email AS employee_email,
-          p.id AS pod_id,
-          p.name AS pod_name,
-          b.name AS brand_name,
-          b.code AS brand_code,
-          pr.code AS process_code
-        FROM roster_schedules rs
-        JOIN users u ON rs.user_id = u.id
-        JOIN pods p ON rs.pod_id = p.id
-        JOIN brands b ON rs.brand_id = b.id
-        JOIN processes pr ON rs.process_id = pr.id
-        WHERE rs.month = ?
-      `;
-
-      const params = [month];
-      if (podId) {
-        sql += ` AND rs.pod_id = ?`;
-        params.push(podId);
+      const filter = { date: { $regex: `^${month}-` }, status: { $ne: 'CANCELLED' } };
+      if (req.query.podId && mongoose.Types.ObjectId.isValid(req.query.podId)) {
+        filter.podId = req.query.podId;
       }
-      sql += ` ORDER BY p.id ASC, u.name ASC, rs.date ASC`;
+      if (req.query.brandId && mongoose.Types.ObjectId.isValid(req.query.brandId)) {
+        filter.brandId = req.query.brandId;
+      }
 
-      const schedules = query.all(sql, params);
+      const docs = await RosterAssignment.find(filter)
+        .populate('userId', 'name email')
+        .populate('podId', 'name')
+        .populate('brandId', 'name code')
+        .populate('processId', 'code')
+        .lean();
+
+      const schedules = docs
+        .map((rs) => ({
+          id: rs._id.toString(),
+          date: rs.date,
+          shift_type: rs.shiftType,
+          status: rs.status,
+          user_id: rs.userId?._id?.toString() || null,
+          employee_name: rs.userId?.name || null,
+          employee_email: rs.userId?.email || null,
+          pod_id: rs.podId?._id?.toString() || null,
+          pod_name: rs.podId?.name || null,
+          brand_name: rs.brandId?.name || null,
+          brand_code: rs.brandId?.code || null,
+          process_code: rs.processId?.code || null
+        }))
+        .sort((a, b) => a.date.localeCompare(b.date));
 
       return res.json({ success: true, month, schedules });
     } catch (error) {
@@ -387,30 +531,32 @@ export const adminController = {
   },
 
   /**
-   * View Audit Logs
+   * View Audit Logs (MongoDB)
    */
-  getAuditLogs: (req, res) => {
+  getAuditLogs: async (req, res) => {
     try {
-      let logs = [];
-      try {
-        logs = query.all(`
-          SELECT 
-            al.id,
-            al.action,
-            al.entity_type,
-            al.entity_id,
-            al.details,
-            al.created_at,
-            u.name as user_name,
-            u.email as user_email
-          FROM audit_logs al
-          LEFT JOIN users u ON al.user_id = u.id
-          ORDER BY al.created_at DESC
-          LIMIT 100
-        `);
-      } catch (err) {
-        logs = [];
-      }
+      const limit = Math.min(200, parseInt(req.query.limit, 10) || 100);
+      const docs = await AuditLog.find({})
+        .populate('userId', 'name email')
+        .sort({ createdAt: -1 })
+        .limit(limit)
+        .lean();
+
+      const logs = docs.map((al) => ({
+        id: al._id.toString(),
+        user_id: al.userId?._id?.toString() || null,
+        action: al.action,
+        entity_type: al.entityType,
+        entity_id: al.entityId || null,
+        details: al.details || '',
+        previous_value: al.previousValue || null,
+        new_value: al.newValue || null,
+        reason: al.reason || null,
+        created_at: al.createdAt,
+        createdAt: al.createdAt,
+        user_name: al.userId?.name || null,
+        user_email: al.userId?.email || null
+      }));
 
       return res.json({ success: true, logs });
     } catch (error) {
@@ -420,38 +566,37 @@ export const adminController = {
   },
 
   /**
-   * Delete Employee or Pod Lead Account cleanly with cascading cleanup
+   * Delete Employee or Pod Lead Account cleanly with cascading cleanup (MongoDB)
    */
-  deleteEmployee: (req, res) => {
+  deleteEmployee: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      if (!id) return res.status(400).json({ success: false, message: 'Valid employee ID required.' });
+      const { id } = req.params;
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        return res.status(400).json({ success: false, message: 'Valid employee ID required.' });
+      }
 
-      const target = query.get('SELECT id, name, role_id FROM users WHERE id = ?', [id]);
-      if (!target) return res.status(404).json({ success: false, message: 'Employee not found.' });
+      const target = await User.findById(id).select('name role').lean();
+      if (!target) {
+        return res.status(404).json({ success: false, message: 'Employee not found.' });
+      }
 
-      if (target.role_id === 1) {
+      if (target.role === 'ADMIN') {
         return res.status(403).json({ success: false, message: 'Cannot delete Super Admin account.' });
       }
 
-      // Cascading cleanups
-      query.run('DELETE FROM pod_memberships WHERE user_id = ?', [id]);
-      query.run('DELETE FROM employee_assignments WHERE user_id = ?', [id]);
-      query.run('DELETE FROM roster_assignments WHERE user_id = ?', [id]);
-      query.run('DELETE FROM roster_schedules WHERE user_id = ?', [id]);
-      query.run('DELETE FROM leave_requests WHERE user_id = ?', [id]);
-      query.run('DELETE FROM employee_leave_balances WHERE user_id = ?', [id]);
-      query.run('DELETE FROM employee_weekly_offs WHERE user_id = ?', [id]);
-      query.run('DELETE FROM compoff_earnings WHERE user_id = ?', [id]);
-      query.run('DELETE FROM compoff_usages WHERE user_id = ?', [id]);
-      query.run('DELETE FROM availability_records WHERE user_id = ?', [id]);
-      query.run('DELETE FROM availability_restrictions WHERE user_id = ?', [id]);
-      query.run('DELETE FROM roster_change_requests WHERE requested_by = ? OR target_user_id = ?', [id, id]);
-      query.run('UPDATE pods SET lead_id = NULL WHERE lead_id = ?', [id]);
+      await Promise.all([
+        PodMembership.deleteMany({ userId: id }),
+        EmployeeAssignment.deleteMany({ userId: id }),
+        RosterAssignment.deleteMany({ userId: id }),
+        WeeklyOff.deleteMany({ userId: id }),
+        CompOff.deleteMany({ userId: id }),
+        AvailabilityRestriction.deleteMany({ userId: id }),
+        Pod.updateMany({ leadId: id }, { $set: { leadId: null } })
+      ]);
 
-      query.run('DELETE FROM users WHERE id = ?', [id]);
+      await User.deleteOne({ _id: id });
 
-      logAuditEvent(req.user.id, 'DELETE_EMPLOYEE', 'USERS', id, `Admin permanently deleted employee '${target.name}'`);
+      await logAuditEvent(req.user.id, 'DELETE_EMPLOYEE', 'USERS', id, `Admin permanently deleted employee '${target.name}'`);
 
       return res.json({ success: true, message: `Employee '${target.name}' permanently deleted.` });
     } catch (error) {
@@ -461,27 +606,32 @@ export const adminController = {
   },
 
   /**
-   * Delete Brand cleanly with cascading cleanup
+   * Delete Brand cleanly with cascading cleanup (MongoDB)
    */
-  deleteBrand: (req, res) => {
+  deleteBrand: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      if (!id) return res.status(400).json({ success: false, message: 'Valid brand ID required.' });
+      const { id } = req.params;
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        return res.status(400).json({ success: false, message: 'Valid brand ID required.' });
+      }
 
-      const brand = query.get('SELECT id, name FROM brands WHERE id = ?', [id]);
-      if (!brand) return res.status(404).json({ success: false, message: 'Brand not found.' });
+      const brand = await Brand.findById(id).select('name').lean();
+      if (!brand) {
+        return res.status(404).json({ success: false, message: 'Brand not found.' });
+      }
 
-      // Cascading cleanups
-      query.run('DELETE FROM brand_processes WHERE brand_id = ?', [id]);
-      query.run('DELETE FROM employee_assignments WHERE brand_id = ?', [id]);
-      query.run('DELETE FROM roster_assignments WHERE brand_id = ?', [id]);
-      query.run('DELETE FROM roster_schedules WHERE brand_id = ?', [id]);
-      query.run('DELETE FROM roster_coverage_gaps WHERE brand_id = ?', [id]);
-      query.run('DELETE FROM calendar_holidays WHERE brand_id = ?', [id]);
+      await Promise.all([
+        BrandProcess.deleteMany({ brandId: id }),
+        EmployeeAssignment.deleteMany({ brandId: id }),
+        RosterAssignment.deleteMany({ brandId: id }),
+        CoverageGap.deleteMany({ brandId: id }),
+        RosterConflict.deleteMany({ brandId: id }),
+        CalendarHoliday.deleteMany({ brandId: id })
+      ]);
 
-      query.run('DELETE FROM brands WHERE id = ?', [id]);
+      await Brand.deleteOne({ _id: id });
 
-      logAuditEvent(req.user.id, 'DELETE_BRAND', 'BRANDS', id, `Admin permanently deleted brand '${brand.name}'`);
+      await logAuditEvent(req.user.id, 'DELETE_BRAND', 'BRANDS', id, `Admin permanently deleted brand '${brand.name}'`);
 
       return res.json({ success: true, message: `Brand '${brand.name}' permanently deleted.` });
     } catch (error) {
@@ -493,10 +643,25 @@ export const adminController = {
   /**
    * Complete System Reset (Wipes all employees, pod leads, brands, assignments, and rosters)
    */
-  systemReset: (req, res) => {
+  systemReset: async (req, res) => {
     try {
-      resetToCleanSlate();
-      logAuditEvent(req.user.id, 'SYSTEM_RESET', 'SYSTEM', 0, 'Admin performed a complete clean state reset (0 employees, 0 pod leads)');
+      await Promise.all([
+        PodMembership.deleteMany({}),
+        EmployeeAssignment.deleteMany({}),
+        RosterAssignment.deleteMany({}),
+        CoverageGap.deleteMany({}),
+        RosterConflict.deleteMany({}),
+        WeeklyOff.deleteMany({}),
+        CompOff.deleteMany({}),
+        AvailabilityRestriction.deleteMany({}),
+        LeaveRequest.deleteMany({}),
+        EmployeeLeaveBalance.deleteMany({}),
+        BrandProcess.deleteMany({}),
+        Brand.deleteMany({}),
+        User.deleteMany({ role: { $ne: 'ADMIN' } }),
+        Pod.updateMany({}, { $set: { leadId: null } })
+      ]);
+      await logAuditEvent(req.user.id, 'SYSTEM_RESET', 'SYSTEM', '0', 'Admin performed a complete clean state reset');
 
       return res.json({
         success: true,
@@ -508,20 +673,17 @@ export const adminController = {
     }
   },
 
-  /**
-   * Reseed Official Assessment Dataset (30 personnel, 3 pods, 6 brands, 4 processes)
-   */
-  reseedAssessment: (req, res) => {
+  reseedAssessment: async (req, res) => {
     try {
-      const result = seedAssessmentData();
-      logAuditEvent(req.user.id, 'SYSTEM_RESEED', 'SYSTEM', 0, 'Admin reseeded official 30-person workforce dataset');
+      await seedMongoDB();
+      await logAuditEvent(req.user.id, 'SYSTEM_RESEED', 'SYSTEM', '0', 'Admin reseeded MongoDB dataset');
       return res.json({
         success: true,
-        message: `Assessment dataset successfully reseeded (${result.count} workforce members across 3 pods & 6 brands).`
+        message: 'MongoDB dataset successfully reseeded.'
       });
     } catch (error) {
       console.error('[Admin reseedAssessment Error]', error);
-      return res.status(500).json({ success: false, message: 'Failed to reseed assessment dataset.' });
+      return res.status(500).json({ success: false, message: 'Failed to reseed dataset.' });
     }
   }
 };

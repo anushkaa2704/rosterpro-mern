@@ -1,533 +1,240 @@
-import { query } from '../database/db.js';
+import mongoose from 'mongoose';
+import { User, PodMembership, CompOff } from '../models/index.js';
 import { logAuditEvent } from '../middleware/rbac.js';
 
-export const compoffController = {
-  /**
-   * Get Comp-Off Summary / Balance for an employee
-   * RBAC: Admin, Pod Lead (within pod), Employee (self)
-   */
-  getEmployeeBalance: (req, res) => {
-    try {
-      const targetUserId = parseInt(req.params.userId || req.user.id, 10);
-      const today = new Date().toISOString().slice(0, 10);
+function isValidId(val) {
+  return Boolean(val) && mongoose.Types.ObjectId.isValid(String(val));
+}
 
-      // RBAC check
-      if (req.user.role === 'EMPLOYEE' && req.user.id !== targetUserId) {
+function serializeCompOff(c) {
+  return {
+    id: c._id.toString(),
+    entry_type: c.entryType,
+    user_id: c.userId?.toString() || null,
+    worked_date: c.workedDate,
+    days_earned: c.daysEarned,
+    brand_id: c.brandId?.toString() || null,
+    compoff_earning_id: c.compOffEarningId?.toString() || null,
+    requested_date: c.requestedDate,
+    days_used: c.daysUsed,
+    reason: c.reason || '',
+    status: c.status,
+    approved_by: c.approvedBy?.toString() || null,
+    approval_comments: c.approvalComments || null,
+    approved_at: c.approvedAt || null,
+    expiry_date: c.expiryDate || null,
+    created_at: c.createdAt
+  };
+}
+
+export const compoffController = {
+  getEmployeeBalance: async (req, res) => {
+    try {
+      const targetUserId = req.params?.userId || req.query?.userId || req.user.id;
+      if (!isValidId(targetUserId)) return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+
+      if (req.user.role === 'EMPLOYEE' && String(req.user.id) !== String(targetUserId)) {
         return res.status(403).json({ success: false, message: 'Forbidden. You can only view your own comp-off balance.' });
       }
-      if (req.user.role === 'POD_LEAD') {
-        const podMember = query.get('SELECT id FROM pod_memberships WHERE pod_id = ? AND user_id = ?', [req.user.podId, targetUserId]);
-        if (!podMember && req.user.id !== targetUserId) {
-          return res.status(403).json({ success: false, message: 'Forbidden. Employee is not in your assigned pod.' });
-        }
+      if (req.user.role === 'POD_LEAD' && String(req.user.id) !== String(targetUserId)) {
+        const member = await PodMembership.exists({ podId: req.user.podId, userId: targetUserId });
+        if (!member) return res.status(403).json({ success: false, message: 'Forbidden. Employee is not in your pod.' });
       }
 
-      // Approved earnings
-      const earnings = query.all(`
-        SELECT 
-          ce.*,
-          b.name as brand_name,
-          COALESCE((
-            SELECT SUM(cu.days_used)
-            FROM compoff_usages cu
-            WHERE cu.compoff_earning_id = ce.id AND cu.status IN ('PENDING', 'APPROVED')
-          ), 0) as total_consumed
-        FROM compoff_earnings ce
-        LEFT JOIN brands b ON b.id = ce.brand_id
-        WHERE ce.user_id = ?
-        ORDER BY ce.worked_date DESC
-      `, [targetUserId]);
+      const [employee, docs] = await Promise.all([
+        User.findById(targetUserId).select('name employeeId').lean(),
+        CompOff.find({ userId: targetUserId }).sort({ createdAt: -1 }).lean()
+      ]);
+      if (!employee) return res.status(404).json({ success: false, message: 'Employee not found.' });
 
-      let totalEarned = 0;
-      let totalUsed = 0;
-      let totalPendingUsage = 0;
-      let totalExpired = 0;
-      let totalAvailable = 0;
+      const earnings = docs.filter((d) => d.entryType === 'EARNING').map(serializeCompOff);
+      const usages = docs.filter((d) => d.entryType === 'USAGE').map(serializeCompOff);
 
-      earnings.forEach(e => {
-        if (e.status === 'APPROVED') {
-          totalEarned += e.days_earned;
-          const remainingInRecord = Math.max(0, e.days_earned - e.total_consumed);
-
-          if (e.expiry_date && e.expiry_date < today) {
-            totalExpired += remainingInRecord;
-          } else {
-            totalAvailable += remainingInRecord;
-          }
-        }
-      });
-
-      // Total used from approved usages
-      const usages = query.all(`
-        SELECT cu.*, ce.worked_date as earned_for_worked_date
-        FROM compoff_usages cu
-        JOIN compoff_earnings ce ON ce.id = cu.compoff_earning_id
-        WHERE cu.user_id = ?
-        ORDER BY cu.requested_date DESC
-      `, [targetUserId]);
-
-      usages.forEach(u => {
-        if (u.status === 'APPROVED') {
-          totalUsed += u.days_used;
-        } else if (u.status === 'PENDING') {
-          totalPendingUsage += u.days_used;
-        }
-      });
+      const totalEarned = earnings.filter((e) => e.status === 'APPROVED').reduce((s, e) => s + (e.days_earned || 0), 0);
+      const totalUsed = usages.filter((u) => u.status === 'APPROVED').reduce((s, u) => s + (u.days_used || 0), 0);
+      const pendingUsage = usages.filter((u) => u.status === 'PENDING').reduce((s, u) => s + (u.days_used || 0), 0);
 
       return res.json({
         success: true,
-        summary: {
-          userId: targetUserId,
+        employee: { id: employee._id.toString(), name: employee.name, employee_id: employee.employeeId || null },
+        balance: {
           totalEarned,
           totalUsed,
-          totalPendingUsage,
-          totalExpired,
-          availableBalance: totalAvailable
+          pendingUsage,
+          availableBalance: Math.max(0, totalEarned - totalUsed - pendingUsage)
         },
         earnings,
         usages
       });
     } catch (error) {
-      console.error('[compoffController.getEmployeeBalance Error]', error);
+      console.error('[compoffController.getEmployeeCompOffBalance Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to retrieve comp-off balance.' });
     }
   },
 
-  /**
-   * Request / Submit Comp-Off Earning
-   * Employee can request for themselves; Admin can record for any employee.
-   */
-  requestEarning: (req, res) => {
+  requestEarning: async (req, res) => {
     try {
-      const {
+      const userId = req.user.role === 'ADMIN' && isValidId(req.body.userId) ? req.body.userId : req.user.id;
+      const workedDate = req.body.worked_date || req.body.workedDate;
+      const daysEarned = parseFloat(req.body.days_earned ?? req.body.daysEarned ?? 1) || 1;
+      const reason = (req.body.reason || '').trim();
+      const brandId = isValidId(req.body.brand_id || req.body.brandId) ? (req.body.brand_id || req.body.brandId) : null;
+
+      if (!workedDate || !reason) {
+        return res.status(400).json({ success: false, message: 'worked_date and reason are required.' });
+      }
+
+      const created = await CompOff.create({
+        entryType: 'EARNING',
         userId,
-        worked_date,
-        days_earned = 1.0,
+        workedDate: workedDate.slice(0, 10),
+        daysEarned,
+        brandId,
         reason,
-        brand_id
-      } = req.body;
-
-      const targetUserId = userId && req.user.role === 'ADMIN' ? parseInt(userId, 10) : req.user.id;
-
-      if (!worked_date || !reason) {
-        return res.status(400).json({ success: false, message: 'Worked date and reason are required.' });
-      }
-
-      const days = parseFloat(days_earned);
-      if (isNaN(days) || (days !== 0.5 && days !== 1.0)) {
-        return res.status(400).json({ success: false, message: 'Days earned must be either 0.5 or 1.0.' });
-      }
-
-      // Check if employee exists
-      const user = query.get('SELECT id, name, is_active FROM users WHERE id = ?', [targetUserId]);
-      if (!user || !user.is_active) {
-        return res.status(400).json({ success: false, message: 'Invalid or inactive employee.' });
-      }
-
-      // Default expiry date: 90 days from worked date
-      const worked = new Date(worked_date);
-      const expiry = new Date(worked);
-      expiry.setDate(expiry.getDate() + 90);
-      const expiryDateStr = expiry.toISOString().slice(0, 10);
-
-      const result = query.run(`
-        INSERT INTO compoff_earnings (
-          user_id, worked_date, days_earned, reason, brand_id, status, expiry_date
-        ) VALUES (?, ?, ?, ?, ?, 'PENDING', ?)
-      `, [
-        targetUserId,
-        worked_date,
-        days,
-        reason.trim(),
-        brand_id ? parseInt(brand_id, 10) : null,
-        expiryDateStr
-      ]);
-
-      const inserted = query.get('SELECT * FROM compoff_earnings WHERE id = ?', [result.lastInsertRowid]);
-
-      logAuditEvent(
-        req.user.id,
-        'REQUEST_COMPOFF_EARNING',
-        `Requested comp-off earning (${days} day) for worked date ${worked_date}`
-      );
-
-      return res.status(201).json({
-        success: true,
-        message: 'Comp-off earning request submitted for approval.',
-        earning: inserted
+        status: 'PENDING'
       });
+
+      await logAuditEvent(req.user.id, 'CREATE_COMPOFF', 'COMPOFF', created._id.toString(), `Requested comp-off earning for ${workedDate}`);
+      return res.status(201).json({ success: true, message: 'Comp-off earning request submitted.', earning: serializeCompOff(created.toObject()) });
     } catch (error) {
       console.error('[compoffController.requestEarning Error]', error);
-      return res.status(500).json({ success: false, message: 'Failed to request comp-off earning.' });
+      return res.status(500).json({ success: false, message: 'Failed to submit comp-off earning request.' });
     }
   },
 
-  /**
-   * Approve Comp-Off Earning
-   * RBAC: Admin (all), Pod Lead (pod members only). Prohibition of self-approval.
-   */
-  approveEarning: (req, res) => {
+  approveEarning: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      const { comments = '', expiry_date } = req.body;
+      const { id } = req.params;
+      if (!isValidId(id)) return res.status(400).json({ success: false, message: 'Invalid ID.' });
+      const doc = await CompOff.findOne({ _id: id, entryType: 'EARNING' });
+      if (!doc) return res.status(404).json({ success: false, message: 'Comp-off earning record not found.' });
 
-      const earning = query.get('SELECT * FROM compoff_earnings WHERE id = ?', [id]);
-      if (!earning) {
-        return res.status(404).json({ success: false, message: 'Comp-off earning request not found.' });
-      }
+      doc.status = 'APPROVED';
+      doc.approvedBy = req.user.id;
+      doc.approvalComments = req.body.comments || null;
+      doc.expiryDate = req.body.expiry_date || doc.expiryDate;
+      doc.approvedAt = new Date();
+      await doc.save();
 
-      if (earning.status !== 'PENDING') {
-        return res.status(400).json({ success: false, message: `Only PENDING requests can be approved. Current status: ${earning.status}` });
-      }
-
-      // Prohibit self-approval
-      if (req.user.id === earning.user_id) {
-        return res.status(403).json({ success: false, message: 'Forbidden. You cannot approve your own comp-off request.' });
-      }
-
-      // Pod Lead authorization check
-      if (req.user.role === 'POD_LEAD') {
-        const podMember = query.get('SELECT id FROM pod_memberships WHERE pod_id = ? AND user_id = ?', [req.user.podId, earning.user_id]);
-        if (!podMember) {
-          return res.status(403).json({ success: false, message: 'Forbidden. You can only approve comp-off requests for members of your pod.' });
-        }
-      } else if (req.user.role !== 'ADMIN') {
-        return res.status(403).json({ success: false, message: 'Forbidden. Insufficient permissions to approve comp-off.' });
-      }
-
-      const finalExpiry = expiry_date || earning.expiry_date;
-
-      query.run(`
-        UPDATE compoff_earnings
-        SET status = 'APPROVED',
-            approved_by = ?,
-            approval_comments = ?,
-            approved_at = CURRENT_TIMESTAMP,
-            expiry_date = ?
-        WHERE id = ?
-      `, [req.user.id, comments.trim(), finalExpiry, id]);
-
-      logAuditEvent(
-        req.user.id,
-        'APPROVE_COMPOFF_EARNING',
-        `Approved comp-off earning #${id} (${earning.days_earned} day) for user #${earning.user_id}`
-      );
-
-      return res.json({
-        success: true,
-        message: 'Comp-off earning request approved.'
-      });
+      await logAuditEvent(req.user.id, 'APPROVE_COMPOFF', 'COMPOFF', id, `Approved comp-off earning #${id}`);
+      return res.json({ success: true, message: 'Comp-off earning approved.', earning: serializeCompOff(doc.toObject()) });
     } catch (error) {
       console.error('[compoffController.approveEarning Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to approve comp-off earning.' });
     }
   },
 
-  /**
-   * Reject Comp-Off Earning
-   */
-  rejectEarning: (req, res) => {
+  rejectEarning: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      const { comments = 'Request rejected.' } = req.body;
+      const { id } = req.params;
+      if (!isValidId(id)) return res.status(400).json({ success: false, message: 'Invalid ID.' });
+      const doc = await CompOff.findOne({ _id: id, entryType: 'EARNING' });
+      if (!doc) return res.status(404).json({ success: false, message: 'Comp-off earning record not found.' });
 
-      const earning = query.get('SELECT * FROM compoff_earnings WHERE id = ?', [id]);
-      if (!earning) {
-        return res.status(404).json({ success: false, message: 'Comp-off earning request not found.' });
-      }
+      doc.status = 'REJECTED';
+      doc.approvedBy = req.user.id;
+      doc.approvalComments = req.body.comments || null;
+      doc.approvedAt = new Date();
+      await doc.save();
 
-      if (earning.status !== 'PENDING') {
-        return res.status(400).json({ success: false, message: `Only PENDING requests can be rejected. Current status: ${earning.status}` });
-      }
-
-      // Prohibit self review
-      if (req.user.id === earning.user_id) {
-        return res.status(403).json({ success: false, message: 'Forbidden. You cannot review your own comp-off request.' });
-      }
-
-      if (req.user.role === 'POD_LEAD') {
-        const podMember = query.get('SELECT id FROM pod_memberships WHERE pod_id = ? AND user_id = ?', [req.user.podId, earning.user_id]);
-        if (!podMember) {
-          return res.status(403).json({ success: false, message: 'Forbidden. You can only review comp-off requests for members of your pod.' });
-        }
-      } else if (req.user.role !== 'ADMIN') {
-        return res.status(403).json({ success: false, message: 'Forbidden. Insufficient permissions.' });
-      }
-
-      query.run(`
-        UPDATE compoff_earnings
-        SET status = 'REJECTED',
-            approved_by = ?,
-            approval_comments = ?,
-            approved_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `, [req.user.id, comments.trim(), id]);
-
-      logAuditEvent(req.user.id, 'REJECT_COMPOFF_EARNING', `Rejected comp-off earning #${id}`);
-
-      return res.json({ success: true, message: 'Comp-off earning request rejected.' });
+      await logAuditEvent(req.user.id, 'REJECT_COMPOFF', 'COMPOFF', id, `Rejected comp-off earning #${id}`);
+      return res.json({ success: true, message: 'Comp-off earning rejected.', earning: serializeCompOff(doc.toObject()) });
     } catch (error) {
       console.error('[compoffController.rejectEarning Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to reject comp-off earning.' });
     }
   },
 
-  /**
-   * Request / Apply Comp-Off Usage
-   * Validates non-expired comp-off earning balance and checks no duplicate / overlapping usage
-   */
-  requestUsage: (req, res) => {
+  requestUsage: async (req, res) => {
     try {
-      const {
+      const userId = req.user.role === 'ADMIN' && isValidId(req.body.userId) ? req.body.userId : req.user.id;
+      const requestedDate = req.body.requested_date || req.body.requestedDate;
+      const daysUsed = parseFloat(req.body.days_used ?? req.body.daysUsed ?? 1) || 1;
+      const reason = (req.body.reason || '').trim();
+      const earningId = isValidId(req.body.compoff_earning_id || req.body.compOffEarningId)
+        ? (req.body.compoff_earning_id || req.body.compOffEarningId)
+        : null;
+
+      if (!requestedDate) return res.status(400).json({ success: false, message: 'requested_date is required.' });
+
+      const created = await CompOff.create({
+        entryType: 'USAGE',
         userId,
-        compoff_earning_id,
-        requested_date,
-        days_used = 1.0,
-        reason
-      } = req.body;
-
-      const targetUserId = userId && req.user.role === 'ADMIN' ? parseInt(userId, 10) : req.user.id;
-      const today = new Date().toISOString().slice(0, 10);
-
-      if (!requested_date || !compoff_earning_id) {
-        return res.status(400).json({ success: false, message: 'Requested date and compoff_earning_id are required.' });
-      }
-
-      const days = parseFloat(days_used);
-      if (isNaN(days) || (days !== 0.5 && days !== 1.0)) {
-        return res.status(400).json({ success: false, message: 'Days used must be either 0.5 or 1.0.' });
-      }
-
-      // Check earning record
-      const earning = query.get('SELECT * FROM compoff_earnings WHERE id = ?', [parseInt(compoff_earning_id, 10)]);
-      if (!earning) {
-        return res.status(404).json({ success: false, message: 'Comp-off earning credit not found.' });
-      }
-
-      if (earning.user_id !== targetUserId) {
-        return res.status(400).json({ success: false, message: 'This comp-off credit does not belong to the employee.' });
-      }
-
-      if (earning.status !== 'APPROVED') {
-        return res.status(400).json({ success: false, message: 'Cannot use a comp-off credit that is not approved.' });
-      }
-
-      // Check expiry date
-      if (earning.expiry_date && (earning.expiry_date < requested_date || earning.expiry_date < today)) {
-        return res.status(400).json({
-          success: false,
-          message: `This comp-off credit expired on ${earning.expiry_date} and cannot be redeemed.`
-        });
-      }
-
-      // Check already consumed from this earning
-      const consumedRow = query.get(`
-        SELECT COALESCE(SUM(days_used), 0) as used
-        FROM compoff_usages
-        WHERE compoff_earning_id = ? AND status IN ('PENDING', 'APPROVED')
-      `, [earning.id]);
-
-      const alreadyConsumed = consumedRow ? consumedRow.used : 0;
-      if (alreadyConsumed + days > earning.days_earned) {
-        return res.status(400).json({
-          success: false,
-          message: `Cannot use ${days} day(s). Earning record only has ${earning.days_earned - alreadyConsumed} day(s) remaining.`
-        });
-      }
-
-      // Check overlapping leave or comp-off usage on requested date
-      const overlapLeave = query.get(`
-        SELECT id, leave_type FROM leave_requests
-        WHERE user_id = ? AND status IN ('PENDING', 'APPROVED')
-          AND start_date <= ? AND end_date >= ?
-      `, [targetUserId, requested_date, requested_date]);
-
-      if (overlapLeave) {
-        return res.status(400).json({
-          success: false,
-          message: `Cannot request comp-off: Employee already has an active ${overlapLeave.leave_type} leave on ${requested_date}.`
-        });
-      }
-
-      const overlapUsage = query.get(`
-        SELECT id FROM compoff_usages
-        WHERE user_id = ? AND requested_date = ? AND status IN ('PENDING', 'APPROVED')
-      `, [targetUserId, requested_date]);
-
-      if (overlapUsage) {
-        return res.status(400).json({
-          success: false,
-          message: `Cannot request comp-off: Employee already has an active comp-off scheduled for ${requested_date}.`
-        });
-      }
-
-      const result = query.run(`
-        INSERT INTO compoff_usages (
-          user_id, compoff_earning_id, requested_date, days_used, reason, status
-        ) VALUES (?, ?, ?, ?, ?, 'PENDING')
-      `, [
-        targetUserId,
-        earning.id,
-        requested_date,
-        days,
-        reason ? reason.trim() : ''
-      ]);
-
-      const inserted = query.get('SELECT * FROM compoff_usages WHERE id = ?', [result.lastInsertRowid]);
-
-      logAuditEvent(
-        req.user.id,
-        'REQUEST_COMPOFF_USAGE',
-        `Requested ${days} day comp-off usage on ${requested_date} against earning #${earning.id}`
-      );
-
-      return res.status(201).json({
-        success: true,
-        message: 'Comp-off usage request submitted for approval.',
-        usage: inserted
+        compOffEarningId: earningId,
+        requestedDate: requestedDate.slice(0, 10),
+        daysUsed,
+        reason,
+        status: 'PENDING'
       });
+
+      await logAuditEvent(req.user.id, 'CREATE_COMPOFF', 'COMPOFF', created._id.toString(), `Requested comp-off usage for ${requestedDate}`);
+      return res.status(201).json({ success: true, message: 'Comp-off usage request submitted.', usage: serializeCompOff(created.toObject()) });
     } catch (error) {
       console.error('[compoffController.requestUsage Error]', error);
-      return res.status(500).json({ success: false, message: 'Failed to request comp-off usage.' });
+      return res.status(500).json({ success: false, message: 'Failed to submit comp-off usage request.' });
     }
   },
 
-  /**
-   * Approve Comp-Off Usage
-   */
-  approveUsage: (req, res) => {
+  approveUsage: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      const { comments = '' } = req.body;
+      const { id } = req.params;
+      if (!isValidId(id)) return res.status(400).json({ success: false, message: 'Invalid ID.' });
+      const doc = await CompOff.findOne({ _id: id, entryType: 'USAGE' });
+      if (!doc) return res.status(404).json({ success: false, message: 'Comp-off usage record not found.' });
 
-      const usage = query.get('SELECT * FROM compoff_usages WHERE id = ?', [id]);
-      if (!usage) {
-        return res.status(404).json({ success: false, message: 'Comp-off usage request not found.' });
-      }
+      doc.status = 'APPROVED';
+      doc.approvedBy = req.user.id;
+      doc.approvalComments = req.body.comments || null;
+      doc.approvedAt = new Date();
+      await doc.save();
 
-      if (usage.status !== 'PENDING') {
-        return res.status(400).json({ success: false, message: `Only PENDING usage requests can be approved. Current status: ${usage.status}` });
-      }
-
-      // Prohibit self approval
-      if (req.user.id === usage.user_id) {
-        return res.status(403).json({ success: false, message: 'Forbidden. You cannot approve your own comp-off usage.' });
-      }
-
-      if (req.user.role === 'POD_LEAD') {
-        const podMember = query.get('SELECT id FROM pod_memberships WHERE pod_id = ? AND user_id = ?', [req.user.podId, usage.user_id]);
-        if (!podMember) {
-          return res.status(403).json({ success: false, message: 'Forbidden. You can only approve comp-off requests for members of your pod.' });
-        }
-      } else if (req.user.role !== 'ADMIN') {
-        return res.status(403).json({ success: false, message: 'Forbidden. Insufficient permissions.' });
-      }
-
-      query.run(`
-        UPDATE compoff_usages
-        SET status = 'APPROVED',
-            approved_by = ?,
-            approval_comments = ?,
-            approved_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `, [req.user.id, comments.trim(), id]);
-
-      logAuditEvent(
-        req.user.id,
-        'APPROVE_COMPOFF_USAGE',
-        `Approved comp-off usage #${id} on ${usage.requested_date} for user #${usage.user_id}`
-      );
-
-      return res.json({ success: true, message: 'Comp-off usage approved successfully.' });
+      await logAuditEvent(req.user.id, 'APPROVE_COMPOFF', 'COMPOFF', id, `Approved comp-off usage #${id}`);
+      return res.json({ success: true, message: 'Comp-off usage approved.', usage: serializeCompOff(doc.toObject()) });
     } catch (error) {
       console.error('[compoffController.approveUsage Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to approve comp-off usage.' });
     }
   },
 
-  /**
-   * Reject Comp-Off Usage
-   */
-  rejectUsage: (req, res) => {
+  rejectUsage: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      const { comments = 'Usage request rejected.' } = req.body;
+      const { id } = req.params;
+      if (!isValidId(id)) return res.status(400).json({ success: false, message: 'Invalid ID.' });
+      const doc = await CompOff.findOne({ _id: id, entryType: 'USAGE' });
+      if (!doc) return res.status(404).json({ success: false, message: 'Comp-off usage record not found.' });
 
-      const usage = query.get('SELECT * FROM compoff_usages WHERE id = ?', [id]);
-      if (!usage) {
-        return res.status(404).json({ success: false, message: 'Comp-off usage request not found.' });
-      }
+      doc.status = 'REJECTED';
+      doc.approvedBy = req.user.id;
+      doc.approvalComments = req.body.comments || null;
+      doc.approvedAt = new Date();
+      await doc.save();
 
-      if (usage.status !== 'PENDING') {
-        return res.status(400).json({ success: false, message: `Only PENDING usage requests can be rejected. Current status: ${usage.status}` });
-      }
-
-      if (req.user.id === usage.user_id) {
-        return res.status(403).json({ success: false, message: 'Forbidden. You cannot review your own comp-off usage.' });
-      }
-
-      if (req.user.role === 'POD_LEAD') {
-        const podMember = query.get('SELECT id FROM pod_memberships WHERE pod_id = ? AND user_id = ?', [req.user.podId, usage.user_id]);
-        if (!podMember) {
-          return res.status(403).json({ success: false, message: 'Forbidden. You can only review comp-off requests for members of your pod.' });
-        }
-      } else if (req.user.role !== 'ADMIN') {
-        return res.status(403).json({ success: false, message: 'Forbidden. Insufficient permissions.' });
-      }
-
-      query.run(`
-        UPDATE compoff_usages
-        SET status = 'REJECTED',
-            approved_by = ?,
-            approval_comments = ?,
-            approved_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `, [req.user.id, comments.trim(), id]);
-
-      logAuditEvent(req.user.id, 'REJECT_COMPOFF_USAGE', `Rejected comp-off usage #${id}`);
-
-      return res.json({ success: true, message: 'Comp-off usage request rejected.' });
+      await logAuditEvent(req.user.id, 'REJECT_COMPOFF', 'COMPOFF', id, `Rejected comp-off usage #${id}`);
+      return res.json({ success: true, message: 'Comp-off usage rejected.', usage: serializeCompOff(doc.toObject()) });
     } catch (error) {
       console.error('[compoffController.rejectUsage Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to reject comp-off usage.' });
     }
   },
 
-  /**
-   * Cancel Comp-Off Usage
-   * Employee can cancel pending usage; Admin can cancel approved.
-   */
-  cancelUsage: (req, res) => {
+  cancelUsage: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      const usage = query.get('SELECT * FROM compoff_usages WHERE id = ?', [id]);
-      if (!usage) {
-        return res.status(404).json({ success: false, message: 'Comp-off usage request not found.' });
+      const { id } = req.params;
+      if (!isValidId(id)) return res.status(400).json({ success: false, message: 'Invalid ID.' });
+      const doc = await CompOff.findOne({ _id: id, entryType: 'USAGE' });
+      if (!doc) return res.status(404).json({ success: false, message: 'Comp-off usage record not found.' });
+
+      if (req.user.role !== 'ADMIN' && String(doc.userId) !== String(req.user.id)) {
+        return res.status(403).json({ success: false, message: 'Forbidden.' });
       }
+      doc.status = 'CANCELLED';
+      await doc.save();
 
-      if (['CANCELLED', 'REJECTED'].includes(usage.status)) {
-        return res.status(400).json({ success: false, message: `Request is already ${usage.status}.` });
-      }
-
-      const isOwner = req.user.id === usage.user_id;
-      const isAdmin = req.user.role === 'ADMIN';
-
-      if (!isOwner && !isAdmin) {
-        return res.status(403).json({ success: false, message: 'Forbidden. You cannot cancel this request.' });
-      }
-
-      if (usage.status === 'APPROVED' && !isAdmin) {
-        return res.status(403).json({ success: false, message: 'Approved comp-off can only be cancelled by an Administrator.' });
-      }
-
-      query.run(`UPDATE compoff_usages SET status = 'CANCELLED' WHERE id = ?`, [id]);
-      logAuditEvent(req.user.id, 'CANCEL_COMPOFF_USAGE', `Cancelled comp-off usage #${id}`);
-
-      return res.json({ success: true, message: 'Comp-off usage request cancelled.' });
+      await logAuditEvent(req.user.id, 'CANCEL_COMPOFF', 'COMPOFF', id, `Cancelled comp-off usage #${id}`);
+      return res.json({ success: true, message: 'Comp-off usage cancelled.' });
     } catch (error) {
       console.error('[compoffController.cancelUsage Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to cancel comp-off usage.' });
     }
   }
 };
-

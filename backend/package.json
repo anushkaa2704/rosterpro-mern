@@ -10,9 +10,7 @@
     "seed": "node src/database/seed.js",
     "db:scenario": "node src/database/seed-rubric-scenario.js",
     "db:inspect": "node src/database/inspect-db.js",
-    "test:e2e": "node src/database/verify-rubric-e2e.js",
-    "migrate:mysql": "node src/database/migrate-to-mysql.js",
-    "clean:mysql": "node src/database/clean-mysql.js"
+    "test:e2e": "node src/database/verify-rubric-e2e.js"
   },
   "engines": {
     "node": ">=22.5.0"
@@ -23,6 +21,6 @@
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "jsonwebtoken": "^9.0.2",
-    "mysql2": "^3.24.6"
+    "mongoose": "^9.13.6"
   }
 }

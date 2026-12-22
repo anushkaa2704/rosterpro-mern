@@ -1,25 +1,35 @@
-import { query } from '../database/db.js';
+import mongoose from 'mongoose';
+import {
+  Pod,
+  PodMembership,
+  Brand,
+  EmployeeAssignment,
+  RosterAssignment,
+  LeaveRequest,
+  RosterChangeRequest
+} from '../models/index.js';
 import { logAuditEvent } from '../middleware/rbac.js';
 import { analyticsService } from '../services/roster/analyticsService.js';
 
-function resolvePodId(req) {
-  if (req.user?.podId) return req.user.podId;
-  const leadPod = query.get('SELECT id FROM pods WHERE lead_id = ?', [req.user.id]);
-  if (leadPod) return leadPod.id;
-  const pm = query.get('SELECT pod_id FROM pod_memberships WHERE user_id = ? LIMIT 1', [req.user.id]);
-  if (pm) return pm.pod_id;
-  const firstPod = query.get('SELECT id FROM pods LIMIT 1');
-  return firstPod?.id || null;
+function isValidId(val) {
+  return Boolean(val) && mongoose.Types.ObjectId.isValid(String(val));
+}
+
+async function resolvePodId(req) {
+  if (req.user?.podId && isValidId(req.user.podId)) return String(req.user.podId);
+  const leadPod = await Pod.findOne({ leadId: req.user.id }).select('_id').lean();
+  if (leadPod) return leadPod._id.toString();
+  const pm = await PodMembership.findOne({ userId: req.user.id }).select('podId').lean();
+  if (pm?.podId) return pm.podId.toString();
+  const firstPod = await Pod.findOne({}).select('_id').lean();
+  return firstPod ? firstPod._id.toString() : null;
 }
 
 export const podLeadController = {
-  /**
-   * Get Pod Lead's Assigned Pod Metrics (Phase 6)
-   */
-  getPodMetrics: (req, res) => {
+  getPodMetrics: async (req, res) => {
     try {
-      const podId = resolvePodId(req);
-      const kpis = analyticsService.getOperationalKPIs({ role: 'POD_LEAD', podId });
+      const podId = await resolvePodId(req);
+      const kpis = await analyticsService.getOperationalKPIs({ role: 'POD_LEAD', podId });
       return res.json({ success: true, metrics: { ...kpis, podId } });
     } catch (error) {
       console.error('[PodLead getPodMetrics Error]', error);
@@ -27,16 +37,13 @@ export const podLeadController = {
     }
   },
 
-  /**
-   * Get Pod-Scoped Analytics (Phase 6)
-   */
-  getPodAnalytics: (req, res) => {
+  getPodAnalytics: async (req, res) => {
     try {
-      const podId = resolvePodId(req);
+      const podId = await resolvePodId(req);
       const { rosterId, versionId } = req.query;
-      const analytics = analyticsService.getRosterAnalytics({
-        rosterId: rosterId ? parseInt(rosterId, 10) : null,
-        versionId: versionId ? parseInt(versionId, 10) : null,
+      const analytics = await analyticsService.getRosterAnalytics({
+        rosterId: isValidId(rosterId) ? String(rosterId) : null,
+        versionId: isValidId(versionId) ? String(versionId) : null,
         podId
       });
       return res.json({ success: true, analytics });
@@ -46,41 +53,46 @@ export const podLeadController = {
     }
   },
 
-  /**
-   * Get Pod Lead's Assigned Pod Details
-   */
-  getMyPod: (req, res) => {
+  getMyPod: async (req, res) => {
     try {
-      const podId = resolvePodId(req);
+      const podId = await resolvePodId(req);
       if (!podId) {
         return res.json({ success: true, pod: null, brands: [], message: 'No active pod assigned.' });
       }
 
-      const pod = query.get(`
-        SELECT 
-          p.id, 
-          p.name, 
-          p.code, 
-          p.description,
-          p.created_at,
-          u.name AS lead_name,
-          u.email AS lead_email,
-          COUNT(pm.user_id) AS member_count
-        FROM pods p
-        LEFT JOIN users u ON p.lead_id = u.id
-        LEFT JOIN pod_memberships pm ON p.id = pm.pod_id
-        WHERE p.id = ?
-        GROUP BY p.id
-      `, [podId]);
+      const [podDoc, memberCount, memberIds] = await Promise.all([
+        Pod.findById(podId).populate('leadId', 'name email').lean(),
+        PodMembership.countDocuments({ podId }),
+        PodMembership.distinct('userId', { podId })
+      ]);
 
-      // Get brands handled by pod members
-      const brands = query.all(`
-        SELECT DISTINCT b.id, b.name, b.code, b.operating_calendar, b.allocation_type
-        FROM brands b
-        JOIN employee_assignments ea ON b.id = ea.brand_id
-        JOIN pod_memberships pm ON ea.user_id = pm.user_id
-        WHERE pm.pod_id = ?
-      `, [podId]);
+      const brandIds = memberIds.length
+        ? await EmployeeAssignment.distinct('brandId', { userId: { $in: memberIds } })
+        : [];
+      const brandDocs = brandIds.length
+        ? await Brand.find({ _id: { $in: brandIds } }).lean()
+        : [];
+
+      const pod = podDoc
+        ? {
+            id: podDoc._id.toString(),
+            name: podDoc.name,
+            code: podDoc.code,
+            description: podDoc.description || '',
+            created_at: podDoc.createdAt,
+            lead_name: podDoc.leadId?.name || null,
+            lead_email: podDoc.leadId?.email || null,
+            member_count: memberCount
+          }
+        : null;
+
+      const brands = brandDocs.map((b) => ({
+        id: b._id.toString(),
+        name: b.name,
+        code: b.code,
+        operating_calendar: b.operatingCalendar,
+        allocation_type: b.allocationType
+      }));
 
       return res.json({ success: true, pod, brands });
     } catch (error) {
@@ -89,37 +101,53 @@ export const podLeadController = {
     }
   },
 
-  /**
-   * Get Members in the Assigned Pod
-   */
-  getPodMembers: (req, res) => {
+  getPodMembers: async (req, res) => {
     try {
-      const podId = resolvePodId(req);
+      const podId = await resolvePodId(req);
       if (!podId) {
         return res.json({ success: true, podId: null, members: [] });
       }
 
-      const members = query.all(`
-        SELECT 
-          u.id, 
-          u.name, 
-          u.email, 
-          u.phone,
-          u.is_active,
-          pm.is_lead,
-          pm.joined_at,
-          b.name AS assigned_brand,
-          b.code AS brand_code,
-          pr.code AS process_code,
-          ea.assignment_type
-        FROM pod_memberships pm
-        JOIN users u ON pm.user_id = u.id
-        LEFT JOIN employee_assignments ea ON u.id = ea.user_id
-        LEFT JOIN brands b ON ea.brand_id = b.id
-        LEFT JOIN processes pr ON ea.process_id = pr.id
-        WHERE pm.pod_id = ? AND u.role_id = 3
-        ORDER BY u.name ASC
-      `, [podId]);
+      const membershipDocs = await PodMembership.find({ podId })
+        .populate('userId', 'name email phone isActive role')
+        .lean();
+
+      const memberUsers = membershipDocs.filter((m) => m.userId && m.userId.role === 'EMPLOYEE');
+      const userIds = memberUsers.map((m) => m.userId._id);
+      const assignments = userIds.length
+        ? await EmployeeAssignment.find({ userId: { $in: userIds }, status: 'ACTIVE' })
+            .populate('brandId', 'name code')
+            .populate('processId', 'code')
+            .lean()
+        : [];
+
+      const assignByUser = new Map();
+      for (const a of assignments) {
+        const uid = a.userId.toString();
+        if (!assignByUser.has(uid) || a.isPrimary) {
+          assignByUser.set(uid, a);
+        }
+      }
+
+      const members = memberUsers
+        .map((m) => {
+          const u = m.userId;
+          const ea = assignByUser.get(u._id.toString());
+          return {
+            id: u._id.toString(),
+            name: u.name,
+            email: u.email,
+            phone: u.phone || null,
+            is_active: Boolean(u.isActive),
+            is_lead: Boolean(m.isLead),
+            joined_at: m.joinedAt,
+            assigned_brand: ea?.brandId?.name || null,
+            brand_code: ea?.brandId?.code || null,
+            process_code: ea?.processId?.code || null,
+            assignment_type: ea?.assignmentType || null
+          };
+        })
+        .sort((a, b) => a.name.localeCompare(b.name));
 
       return res.json({ success: true, podId, members });
     } catch (error) {
@@ -128,36 +156,40 @@ export const podLeadController = {
     }
   },
 
-  /**
-   * Get Monthly Roster strictly for the assigned Pod
-   */
-  getPodRoster: (req, res) => {
+  getPodRoster: async (req, res) => {
     try {
-      const podId = resolvePodId(req);
+      const podId = await resolvePodId(req);
       const month = req.query.month || '2026-11';
-
       if (!podId) {
         return res.json({ success: true, podId: null, month, schedules: [] });
       }
 
-      const schedules = query.all(`
-        SELECT 
-          rs.id,
-          rs.date,
-          rs.shift_type,
-          rs.status,
-          u.id AS user_id,
-          u.name AS employee_name,
-          b.name AS brand_name,
-          b.code AS brand_code,
-          pr.code AS process_code
-        FROM roster_schedules rs
-        JOIN users u ON rs.user_id = u.id
-        JOIN brands b ON rs.brand_id = b.id
-        JOIN processes pr ON rs.process_id = pr.id
-        WHERE rs.pod_id = ? AND rs.month = ?
-        ORDER BY u.name ASC, rs.date ASC
-      `, [podId, month]);
+      const docs = await RosterAssignment.find({
+        podId,
+        date: { $regex: `^${month}-` },
+        status: { $ne: 'CANCELLED' }
+      })
+        .populate('userId', 'name')
+        .populate('brandId', 'name code')
+        .populate('processId', 'code')
+        .lean();
+
+      const schedules = docs
+        .map((rs) => ({
+          id: rs._id.toString(),
+          date: rs.date,
+          shift_type: rs.shiftType,
+          status: rs.status,
+          user_id: rs.userId?._id?.toString() || null,
+          employee_name: rs.userId?.name || null,
+          brand_name: rs.brandId?.name || null,
+          brand_code: rs.brandId?.code || null,
+          process_code: rs.processId?.code || null
+        }))
+        .sort((a, b) => {
+          const n = (a.employee_name || '').localeCompare(b.employee_name || '');
+          return n !== 0 ? n : a.date.localeCompare(b.date);
+        });
 
       return res.json({ success: true, podId, month, schedules });
     } catch (error) {
@@ -166,36 +198,33 @@ export const podLeadController = {
     }
   },
 
-  /**
-   * Get Leave Requests from Assigned Pod Members
-   */
-  getPodLeaves: (req, res) => {
+  getPodLeaves: async (req, res) => {
     try {
-      const podId = resolvePodId(req);
+      const podId = await resolvePodId(req);
       if (!podId) {
         return res.json({ success: true, podId: null, leaves: [] });
       }
 
-      const leaves = query.all(`
-        SELECT 
-          lr.id,
-          lr.leave_type,
-          lr.start_date,
-          lr.end_date,
-          lr.reason,
-          lr.status,
-          lr.pod_lead_recommendation,
-          lr.review_notes,
-          lr.created_at,
-          u.id AS user_id,
-          u.name AS employee_name,
-          u.email AS employee_email
-        FROM leave_requests lr
-        JOIN users u ON lr.user_id = u.id
-        JOIN pod_memberships pm ON u.id = pm.user_id
-        WHERE pm.pod_id = ?
-        ORDER BY lr.created_at DESC
-      `, [podId]);
+      const podUserIds = await PodMembership.distinct('userId', { podId });
+      const docs = await LeaveRequest.find({ userId: { $in: podUserIds } })
+        .populate('userId', 'name email')
+        .sort({ createdAt: -1 })
+        .lean();
+
+      const leaves = docs.map((lr) => ({
+        id: lr._id.toString(),
+        leave_type: lr.leaveType,
+        start_date: lr.startDate,
+        end_date: lr.endDate,
+        reason: lr.reason,
+        status: lr.status,
+        pod_lead_recommendation: lr.podLeadRecommendation || null,
+        review_notes: lr.reviewNotes || lr.approvalComments || null,
+        created_at: lr.createdAt,
+        user_id: lr.userId?._id?.toString() || null,
+        employee_name: lr.userId?.name || null,
+        employee_email: lr.userId?.email || null
+      }));
 
       return res.json({ success: true, podId, leaves });
     } catch (error) {
@@ -204,94 +233,99 @@ export const podLeadController = {
     }
   },
 
-  /**
-   * Submit Recommendation on Pod Member's Leave Request
-   */
-  recommendLeave: (req, res) => {
+  recommendLeave: async (req, res) => {
     try {
       const { id } = req.params;
-      const { recommendation, notes } = req.body; // 'APPROVE' or 'REJECT'
+      const { recommendation, notes } = req.body;
       const podId = req.user.podId;
 
+      if (!isValidId(id)) {
+        return res.status(400).json({ success: false, message: 'Invalid leave request ID.' });
+      }
       if (!['APPROVE', 'REJECT'].includes(recommendation)) {
         return res.status(400).json({ success: false, message: "Recommendation must be 'APPROVE' or 'REJECT'." });
       }
 
-      // Verify the leave belongs to a member of this Pod Lead's pod
-      const leave = query.get(`
-        SELECT lr.id, lr.user_id, pm.pod_id
-        FROM leave_requests lr
-        JOIN pod_memberships pm ON lr.user_id = pm.user_id
-        WHERE lr.id = ?
-      `, [id]);
-
+      const leave = await LeaveRequest.findById(id);
       if (!leave) {
         return res.status(404).json({ success: false, message: 'Leave request not found.' });
       }
 
-      if (leave.pod_id !== podId && req.user.role !== 'ADMIN') {
+      const membership = await PodMembership.findOne({ userId: leave.userId }).select('podId').lean();
+      if (req.user.role !== 'ADMIN' && (!membership || String(membership.podId) !== String(podId))) {
         return res.status(403).json({
           success: false,
           message: 'Forbidden. You can only recommend decisions on leaves for your assigned pod members.'
         });
       }
 
-      query.run(`
-        UPDATE leave_requests
-        SET pod_lead_recommendation = ?, 
-            status = 'RECOMMENDED', 
-            review_notes = COALESCE(?, review_notes),
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `, [recommendation, notes || null, id]);
+      leave.podLeadRecommendation = recommendation;
+      leave.status = 'RECOMMENDED';
+      if (notes) leave.reviewNotes = notes;
+      await leave.save();
 
-      logAuditEvent(req.user.id, 'RECOMMEND_LEAVE', 'LEAVE_REQUESTS', id, `Pod Lead recommended ${recommendation} for leave #${id}`);
+      await logAuditEvent(
+        req.user.id,
+        'RECOMMEND_LEAVE',
+        'LEAVE',
+        id,
+        `Pod Lead recommended ${recommendation} for leave #${id}`
+      );
 
-      return res.json({ success: true, message: `Recommendation '${recommendation}' submitted to Operations Admin.` });
+      return res.json({
+        success: true,
+        message: `Recommendation '${recommendation}' submitted to Operations Admin.`
+      });
     } catch (error) {
       console.error('[RecommendLeave Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to submit recommendation.' });
     }
   },
 
-  /**
-   * Submit Roster Change Request to Admin
-   */
-  submitChangeRequest: (req, res) => {
+  submitChangeRequest: async (req, res) => {
     try {
       const targetUserId = req.body.targetUserId || req.body.userId;
       const { date, proposedShift, reason } = req.body;
       const currentShift = req.body.currentShift || 'GENERAL';
-      let podId = req.user.podId;
+      const podId = await resolvePodId(req);
 
-      if (!podId) {
-        const pm = query.get('SELECT pod_id FROM pod_memberships WHERE user_id = ? LIMIT 1', [req.user.id]);
-        podId = pm?.pod_id;
+      if (!isValidId(targetUserId) || !date || !proposedShift || !reason) {
+        return res.status(400).json({
+          success: false,
+          message: 'Employee, date, proposed shift, and justification reason are required.'
+        });
       }
 
-      if (!targetUserId || !date || !proposedShift || !reason) {
-        return res.status(400).json({ success: false, message: 'Employee, date, proposed shift, and justification reason are required.' });
-      }
-
-      // Verify target employee belongs to this pod if podId is established
       if (podId) {
-        const membership = query.get('SELECT pod_id FROM pod_memberships WHERE user_id = ?', [targetUserId]);
-        if (membership && membership.pod_id !== podId) {
+        const membership = await PodMembership.findOne({ userId: targetUserId }).select('podId').lean();
+        if (membership && String(membership.podId) !== String(podId)) {
           return res.status(403).json({ success: false, message: 'Target employee is not a member of your pod.' });
         }
       }
 
-      const result = query.run(`
-        INSERT INTO roster_change_requests (pod_id, requested_by, target_user_id, date, current_shift, proposed_shift, reason, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING')
-      `, [podId || null, req.user.id, targetUserId, date, currentShift, proposedShift, reason.trim()]);
+      const created = await RosterChangeRequest.create({
+        podId: podId || null,
+        requestedBy: req.user.id,
+        targetUserId,
+        date,
+        currentShift,
+        proposedShift,
+        reason: reason.trim(),
+        status: 'PENDING'
+      });
 
-      logAuditEvent(req.user.id, 'SUBMIT_ROSTER_CHANGE', 'ROSTER_CHANGE_REQUESTS', result.lastInsertRowid, `Change requested for user ${targetUserId} on ${date}`);
+      await logAuditEvent(
+        req.user.id,
+        'SUBMIT_ROSTER_CHANGE',
+        'ROSTER_CHANGE_REQUESTS',
+        created._id.toString(),
+        `Change requested for user ${targetUserId} on ${date}`
+      );
 
       return res.status(201).json({
         success: true,
         message: 'Roster change request submitted to Operations Admin for approval.',
-        requestId: result.lastInsertRowid
+        requestId: created._id.toString()
       });
     } catch (error) {
       console.error('[SubmitChangeRequest Error]', error);
@@ -299,36 +333,28 @@ export const podLeadController = {
     }
   },
 
-  /**
-   * View Status of Submitted Change Requests
-   */
-  getChangeRequests: (req, res) => {
+  getChangeRequests: async (req, res) => {
     try {
-      let podId = req.user.podId;
-      if (!podId) {
-        const pm = query.get('SELECT pod_id FROM pod_memberships WHERE user_id = ? LIMIT 1', [req.user.id]);
-        podId = pm?.pod_id;
-      }
-
+      const podId = await resolvePodId(req);
       if (!podId) {
         return res.json({ success: true, requests: [], changeRequests: [] });
       }
 
-      const requests = query.all(`
-        SELECT 
-          rcr.id,
-          rcr.date,
-          rcr.current_shift,
-          rcr.proposed_shift,
-          rcr.reason,
-          rcr.status,
-          rcr.created_at,
-          COALESCE(u.name, 'Employee') AS employee_name
-        FROM roster_change_requests rcr
-        LEFT JOIN users u ON rcr.target_user_id = u.id
-        WHERE rcr.pod_id = ?
-        ORDER BY rcr.created_at DESC
-      `, [podId]);
+      const docs = await RosterChangeRequest.find({ podId })
+        .populate('targetUserId', 'name')
+        .sort({ createdAt: -1 })
+        .lean();
+
+      const requests = docs.map((rcr) => ({
+        id: rcr._id.toString(),
+        date: rcr.date,
+        current_shift: rcr.currentShift,
+        proposed_shift: rcr.proposedShift,
+        reason: rcr.reason,
+        status: rcr.status,
+        created_at: rcr.createdAt,
+        employee_name: rcr.targetUserId?.name || 'Employee'
+      }));
 
       return res.json({ success: true, requests, changeRequests: requests });
     } catch (error) {
@@ -337,4 +363,3 @@ export const podLeadController = {
     }
   }
 };
-

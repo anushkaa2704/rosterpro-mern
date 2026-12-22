@@ -1,61 +1,50 @@
-import { query } from '../database/db.js';
+import mongoose from 'mongoose';
+import { User, PodMembership, WeeklyOff, DAY_NAMES } from '../models/index.js';
 import { logAuditEvent } from '../middleware/rbac.js';
 
-const DAY_NAMES = ['SUNDAY', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY'];
+function isValidId(val) {
+  return Boolean(val) && mongoose.Types.ObjectId.isValid(String(val));
+}
+
+function serializeWeeklyOff(w) {
+  return {
+    id: w._id.toString(),
+    user_id: w.userId.toString(),
+    off_type: w.offType,
+    day_of_week: w.dayOfWeek,
+    day_name: w.dayName,
+    pattern: w.pattern,
+    effective_from: w.effectiveFrom,
+    effective_to: w.effectiveTo,
+    is_active: Boolean(w.isActive),
+    notes: w.notes || '',
+    created_at: w.createdAt
+  };
+}
 
 export const weeklyOffController = {
-  /**
-   * Get Weekly Off Configurations for an Employee
-   * RBAC: Admin, Pod Lead (within pod), Employee (self)
-   */
-  getEmployeeWeeklyOffs: (req, res) => {
+  getEmployeeWeeklyOffs: async (req, res) => {
     try {
-      const targetUserId = parseInt(req.params.employeeId, 10);
-      if (!targetUserId) {
+      const targetUserId = req.params.employeeId;
+      if (!isValidId(targetUserId)) {
         return res.status(400).json({ success: false, message: 'Invalid employee ID specified.' });
       }
-
-      // RBAC check
-      if (req.user.role === 'EMPLOYEE' && req.user.id !== targetUserId) {
+      if (req.user.role === 'EMPLOYEE' && String(req.user.id) !== String(targetUserId)) {
         return res.status(403).json({ success: false, message: 'Forbidden. You can only view your own weekly off schedule.' });
       }
-      if (req.user.role === 'POD_LEAD') {
-        const podMember = query.get('SELECT id FROM pod_memberships WHERE pod_id = ? AND user_id = ?', [req.user.podId, targetUserId]);
-        if (!podMember) {
-          return res.status(403).json({ success: false, message: 'Forbidden. Employee is not in your assigned pod.' });
-        }
+      if (req.user.role === 'POD_LEAD' && String(req.user.id) !== String(targetUserId)) {
+        const podMember = await PodMembership.exists({ podId: req.user.podId, userId: targetUserId });
+        if (!podMember) return res.status(403).json({ success: false, message: 'Forbidden. Employee is not in your assigned pod.' });
       }
 
-      const employee = query.get('SELECT id, name, employee_id FROM users WHERE id = ?', [targetUserId]);
-      if (!employee) {
-        return res.status(404).json({ success: false, message: 'Employee not found.' });
-      }
+      const employee = await User.findById(targetUserId).select('name employeeId').lean();
+      if (!employee) return res.status(404).json({ success: false, message: 'Employee not found.' });
 
-      const weeklyOffs = query.all(`
-        SELECT 
-          ewo.id,
-          ewo.user_id,
-          ewo.off_type,
-          ewo.day_of_week,
-          ewo.day_name,
-          ewo.pattern,
-          ewo.effective_from,
-          ewo.effective_to,
-          ewo.is_active,
-          ewo.notes,
-          ewo.created_at
-        FROM employee_weekly_offs ewo
-        WHERE ewo.user_id = ?
-        ORDER BY ewo.is_active DESC, ewo.effective_from DESC
-      `, [targetUserId]).map(w => ({
-        ...w,
-        is_active: Boolean(w.is_active)
-      }));
-
+      const docs = await WeeklyOff.find({ userId: targetUserId }).sort({ isActive: -1, effectiveFrom: -1 }).lean();
       return res.json({
         success: true,
-        employee,
-        weeklyOffs
+        employee: { id: employee._id.toString(), name: employee.name, employee_id: employee.employeeId || null },
+        weeklyOffs: docs.map(serializeWeeklyOff)
       });
     } catch (error) {
       console.error('[weeklyOffController.getEmployeeWeeklyOffs Error]', error);
@@ -63,88 +52,40 @@ export const weeklyOffController = {
     }
   },
 
-  /**
-   * Configure Weekly Off for Employee
-   * Admin only
-   */
-  configureWeeklyOff: (req, res) => {
+  configureWeeklyOff: async (req, res) => {
     try {
-      const targetUserId = parseInt(req.params.employeeId, 10);
-      if (!targetUserId) {
-        return res.status(400).json({ success: false, message: 'Invalid employee ID specified.' });
-      }
+      const targetUserId = req.params.employeeId;
+      if (!isValidId(targetUserId)) return res.status(400).json({ success: false, message: 'Invalid employee ID.' });
 
-      const employee = query.get('SELECT id, name, employee_id, is_active FROM users WHERE id = ?', [targetUserId]);
-      if (!employee) {
-        return res.status(404).json({ success: false, message: 'Employee not found.' });
-      }
-      if (!employee.is_active) {
-        return res.status(400).json({ success: false, message: 'Cannot configure weekly off for an inactive employee.' });
-      }
+      const employee = await User.findById(targetUserId).select('name isActive').lean();
+      if (!employee) return res.status(404).json({ success: false, message: 'Employee not found.' });
+      if (!employee.isActive) return res.status(400).json({ success: false, message: 'Cannot configure weekly off for an inactive employee.' });
 
-      const {
-        off_type = 'FIXED',
-        day_of_week,
-        pattern = null,
-        effective_from = new Date().toISOString().slice(0, 10),
-        effective_to = null,
-        notes = '',
-        replace_existing = false
-      } = req.body;
+      const { off_type = 'FIXED', day_of_week, pattern = null, effective_from = new Date().toISOString().slice(0, 10), effective_to = null, notes = '', replace_existing = false } = req.body;
+      const dow = day_of_week !== undefined && day_of_week !== null && day_of_week !== '' ? parseInt(day_of_week, 10) : null;
+      const dayName = dow !== null && dow >= 0 && dow <= 6 ? DAY_NAMES[dow] : null;
 
-      let dow = day_of_week !== undefined && day_of_week !== null && day_of_week !== '' ? parseInt(day_of_week, 10) : null;
-      let dayName = null;
-
-      if (['FIXED', 'MULTIPLE_FIXED'].includes(off_type)) {
-        if (dow === null || isNaN(dow) || dow < 0 || dow > 6) {
-          return res.status(400).json({ success: false, message: 'Please specify a valid day_of_week (0=Sunday to 6=Saturday).' });
-        }
-        dayName = DAY_NAMES[dow];
-      } else if (off_type === 'ROTATIONAL') {
-        if (!pattern || !pattern.trim()) {
-          return res.status(400).json({ success: false, message: 'Please specify a rotation pattern or cycle definition.' });
-        }
-      }
-
-      if (effective_to && new Date(effective_from) > new Date(effective_to)) {
-        return res.status(400).json({ success: false, message: 'Effective from date cannot be after effective to date.' });
-      }
-
-      // Optionally deactivate existing configurations if replacing
       if (replace_existing) {
-        query.run('UPDATE employee_weekly_offs SET is_active = 0 WHERE user_id = ?', [targetUserId]);
+        await WeeklyOff.updateMany({ userId: targetUserId }, { $set: { isActive: false } });
       }
 
-      const result = query.run(`
-        INSERT INTO employee_weekly_offs (
-          user_id, off_type, day_of_week, day_name, pattern, effective_from, effective_to, is_active, notes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
-      `, [
-        targetUserId,
-        off_type,
-        dow,
+      const created = await WeeklyOff.create({
+        userId: targetUserId,
+        offType: off_type,
+        dayOfWeek: dow,
         dayName,
-        pattern ? pattern.trim() : null,
-        effective_from,
-        effective_to || null,
-        notes ? notes.trim() : ''
-      ]);
+        pattern: pattern ? pattern.trim() : null,
+        effectiveFrom: effective_from,
+        effectiveTo: effective_to || null,
+        isActive: true,
+        notes: notes ? notes.trim() : ''
+      });
 
-      const created = query.get('SELECT * FROM employee_weekly_offs WHERE id = ?', [result.lastInsertRowid]);
-
-      logAuditEvent(
-        req.user.id,
-        'CONFIGURE_WEEKLY_OFF',
-        `Configured ${off_type} weekly off (${dayName || pattern}) for ${employee.name}`
-      );
-
+      await logAuditEvent(req.user.id, 'CONFIGURE_WEEKLY_OFF', 'WEEKLY_OFF', created._id.toString(), `Configured ${off_type} weekly off for ${employee.name}`);
       return res.status(201).json({
         success: true,
         message: `Weekly off configured successfully for ${employee.name}.`,
-        weeklyOff: {
-          ...created,
-          is_active: Boolean(created.is_active)
-        }
+        weeklyOff: serializeWeeklyOff(created.toObject())
       });
     } catch (error) {
       console.error('[weeklyOffController.configureWeeklyOff Error]', error);
@@ -152,101 +93,47 @@ export const weeklyOffController = {
     }
   },
 
-  /**
-   * Update Weekly Off Schedule
-   * Admin only
-   */
-  updateWeeklyOff: (req, res) => {
+  updateWeeklyOff: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      if (!id) {
-        return res.status(400).json({ success: false, message: 'Invalid ID specified.' });
+      const { id } = req.params;
+      if (!isValidId(id)) return res.status(400).json({ success: false, message: 'Invalid ID specified.' });
+      const doc = await WeeklyOff.findById(id);
+      if (!doc) return res.status(404).json({ success: false, message: 'Weekly off record not found.' });
+
+      const { off_type, day_of_week, pattern, effective_from, effective_to, is_active, notes } = req.body;
+      if (off_type !== undefined) doc.offType = off_type;
+      if (day_of_week !== undefined) {
+        const dow = day_of_week !== null && day_of_week !== '' ? parseInt(day_of_week, 10) : null;
+        doc.dayOfWeek = dow;
+        doc.dayName = dow !== null ? DAY_NAMES[dow] : null;
       }
+      if (pattern !== undefined) doc.pattern = pattern ? pattern.trim() : null;
+      if (effective_from !== undefined) doc.effectiveFrom = effective_from;
+      if (effective_to !== undefined) doc.effectiveTo = effective_to;
+      if (is_active !== undefined) doc.isActive = Boolean(is_active);
+      if (notes !== undefined) doc.notes = notes ? notes.trim() : '';
+      await doc.save();
 
-      const existing = query.get('SELECT * FROM employee_weekly_offs WHERE id = ?', [id]);
-      if (!existing) {
-        return res.status(404).json({ success: false, message: 'Weekly off record not found.' });
-      }
-
-      const {
-        off_type,
-        day_of_week,
-        pattern,
-        effective_from,
-        effective_to,
-        is_active,
-        notes
-      } = req.body;
-
-      const finalType = off_type || existing.off_type;
-      let finalDow = day_of_week !== undefined ? (day_of_week !== null && day_of_week !== '' ? parseInt(day_of_week, 10) : null) : existing.day_of_week;
-      let finalDayName = finalDow !== null ? DAY_NAMES[finalDow] : null;
-
-      const finalFrom = effective_from || existing.effective_from;
-      const finalTo = effective_to !== undefined ? effective_to : existing.effective_to;
-
-      if (finalFrom && finalTo && new Date(finalFrom) > new Date(finalTo)) {
-        return res.status(400).json({ success: false, message: 'Effective from date cannot be after effective to date.' });
-      }
-
-      const finalActive = is_active !== undefined ? (is_active ? 1 : 0) : existing.is_active;
-
-      query.run(`
-        UPDATE employee_weekly_offs
-        SET off_type = ?, day_of_week = ?, day_name = ?, pattern = ?, effective_from = ?, effective_to = ?, is_active = ?, notes = ?
-        WHERE id = ?
-      `, [
-        finalType,
-        finalDow,
-        finalDayName,
-        pattern !== undefined ? (pattern ? pattern.trim() : null) : existing.pattern,
-        finalFrom,
-        finalTo,
-        finalActive,
-        notes !== undefined ? (notes ? notes.trim() : '') : existing.notes,
-        id
-      ]);
-
-      logAuditEvent(req.user.id, 'UPDATE_WEEKLY_OFF', `Updated weekly off record #${id}`);
-
-      return res.json({
-        success: true,
-        message: 'Weekly off record updated successfully.'
-      });
+      await logAuditEvent(req.user.id, 'UPDATE_WEEKLY_OFF', 'WEEKLY_OFF', id, `Updated weekly off record #${id}`);
+      return res.json({ success: true, message: 'Weekly off record updated successfully.' });
     } catch (error) {
       console.error('[weeklyOffController.updateWeeklyOff Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to update weekly off record.' });
     }
   },
 
-  /**
-   * Delete / Deactivate Weekly Off
-   * Admin only
-   */
-  deleteWeeklyOff: (req, res) => {
+  deleteWeeklyOff: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      if (!id) {
-        return res.status(400).json({ success: false, message: 'Invalid ID specified.' });
-      }
+      const { id } = req.params;
+      if (!isValidId(id)) return res.status(400).json({ success: false, message: 'Invalid ID specified.' });
+      const deleted = await WeeklyOff.findByIdAndDelete(id);
+      if (!deleted) return res.status(404).json({ success: false, message: 'Weekly off record not found.' });
 
-      const existing = query.get('SELECT * FROM employee_weekly_offs WHERE id = ?', [id]);
-      if (!existing) {
-        return res.status(404).json({ success: false, message: 'Weekly off record not found.' });
-      }
-
-      query.run('DELETE FROM employee_weekly_offs WHERE id = ?', [id]);
-
-      logAuditEvent(req.user.id, 'DELETE_WEEKLY_OFF', `Deleted weekly off record #${id}`);
-
-      return res.json({
-        success: true,
-        message: 'Weekly off record removed successfully.'
-      });
+      await logAuditEvent(req.user.id, 'DELETE_WEEKLY_OFF', 'WEEKLY_OFF', id, `Deleted weekly off record #${id}`);
+      return res.json({ success: true, message: 'Weekly off record removed successfully.' });
     } catch (error) {
       console.error('[weeklyOffController.deleteWeeklyOff Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to remove weekly off record.' });
     }
   }
 };
-

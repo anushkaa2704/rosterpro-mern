@@ -1,8 +1,20 @@
 const DAY_NAMES = ['SUNDAY', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY'];
 
+function idStr(val) {
+  return val !== null && val !== undefined ? val.toString() : '';
+}
+
+function dateStr(val) {
+  if (!val) return null;
+  if (typeof val === 'string') return val.slice(0, 10);
+  if (val instanceof Date) return val.toISOString().slice(0, 10);
+  return String(val).slice(0, 10);
+}
+
 export const employeeEligibilityService = {
   /**
-   * Pre-index all employee availability constraints for fast in-memory evaluations
+   * Pre-index all employee availability constraints for fast in-memory evaluations.
+   * Accepts either normalized snake_case records or raw Mongoose docs.
    */
   createAvailabilityIndex: ({
     weeklyOffs = [],
@@ -12,49 +24,60 @@ export const employeeEligibilityService = {
     availabilityRestrictions = []
   }) => {
     const weeklyOffByUser = new Map();
-    weeklyOffs.forEach(wo => {
-      const list = weeklyOffByUser.get(wo.user_id) || [];
+    weeklyOffs.forEach((wo) => {
+      const uid = idStr(wo.user_id ?? wo.userId);
+      const list = weeklyOffByUser.get(uid) || [];
       list.push(wo);
-      weeklyOffByUser.set(wo.user_id, list);
+      weeklyOffByUser.set(uid, list);
     });
 
     const leaveByUserAndDate = new Map();
-    approvedLeaves.forEach(l => {
-      const start = new Date(l.start_date);
-      const end = new Date(l.end_date);
-      let cur = new Date(start);
+    approvedLeaves.forEach((l) => {
+      const uid = idStr(l.user_id ?? l.userId);
+      const start = new Date(dateStr(l.start_date ?? l.startDate));
+      const end = new Date(dateStr(l.end_date ?? l.endDate));
+      const cur = new Date(start);
       while (cur <= end) {
         const dtStr = cur.toISOString().slice(0, 10);
-        leaveByUserAndDate.set(`${l.user_id}_${dtStr}`, l);
+        leaveByUserAndDate.set(`${uid}_${dtStr}`, l);
         cur.setDate(cur.getDate() + 1);
       }
     });
 
     const pendingLeaveByUserAndDate = new Map();
-    pendingLeaves.forEach(l => {
-      const start = new Date(l.start_date);
-      const end = new Date(l.end_date);
-      let cur = new Date(start);
+    pendingLeaves.forEach((l) => {
+      const uid = idStr(l.user_id ?? l.userId);
+      const start = new Date(dateStr(l.start_date ?? l.startDate));
+      const end = new Date(dateStr(l.end_date ?? l.endDate));
+      const cur = new Date(start);
       while (cur <= end) {
         const dtStr = cur.toISOString().slice(0, 10);
-        pendingLeaveByUserAndDate.set(`${l.user_id}_${dtStr}`, l);
+        pendingLeaveByUserAndDate.set(`${uid}_${dtStr}`, l);
         cur.setDate(cur.getDate() + 1);
       }
     });
 
     const compoffByUserAndDate = new Map();
-    approvedCompOffs.forEach(co => {
-      compoffByUserAndDate.set(`${co.user_id}_${co.requested_date}`, co);
+    approvedCompOffs.forEach((co) => {
+      const uid = idStr(co.user_id ?? co.userId);
+      const reqDt = dateStr(co.requested_date ?? co.requestedDate);
+      if (reqDt) {
+        compoffByUserAndDate.set(`${uid}_${reqDt}`, co);
+      }
     });
 
     const restrictionByUserAndDate = new Map();
-    availabilityRestrictions.forEach(r => {
-      const start = new Date(r.start_date);
-      const end = new Date(r.end_date);
-      let cur = new Date(start);
+    availabilityRestrictions.forEach((r) => {
+      const uid = idStr(r.user_id ?? r.userId);
+      const s = dateStr(r.start_date ?? r.startDate);
+      const e = dateStr(r.end_date ?? r.endDate) || s;
+      if (!s) return;
+      const start = new Date(s);
+      const end = new Date(e);
+      const cur = new Date(start);
       while (cur <= end) {
         const dtStr = cur.toISOString().slice(0, 10);
-        restrictionByUserAndDate.set(`${r.user_id}_${dtStr}`, r);
+        restrictionByUserAndDate.set(`${uid}_${dtStr}`, r);
         cur.setDate(cur.getDate() + 1);
       }
     });
@@ -79,32 +102,44 @@ export const employeeEligibilityService = {
     processId,
     employeeAssignments = [],
     availabilityIndex,
-    assignedEmployeesOnDate = new Set() // Set of user_ids already scheduled on this date
+    assignedEmployeesOnDate = new Set()
   }) => {
+    const empId = idStr(employee.id ?? employee._id);
+    const targetBrandId = idStr(brandId);
+    const targetProcessId = idStr(processId);
+
     // 1. Employee Active Status
     if (employee.status !== 'ACTIVE') {
       return { isEligible: false, reason: 'Employee is inactive', category: 'INACTIVE' };
     }
 
     // 2. Employment Joining Date
-    if (employee.joining_date && employee.joining_date > date) {
+    const joiningDate = dateStr(employee.joining_date ?? employee.joiningDate);
+    if (joiningDate && joiningDate > date) {
       return { isEligible: false, reason: 'Date precedes employee joining date', category: 'PRE_JOINING' };
     }
 
     // 3. Double Booking Check (Already assigned to work on this date)
-    if (assignedEmployeesOnDate.has(employee.id)) {
+    if (assignedEmployeesOnDate.has(empId)) {
       return { isEligible: false, reason: 'Already assigned to work on this date', category: 'DOUBLE_BOOKING' };
     }
 
     // 4. Valid Brand-Process Assignment
-    const validAssignment = employeeAssignments.find(ea => 
-      ea.user_id === employee.id &&
-      ea.brand_id === brandId &&
-      ea.process_id === processId &&
-      ea.status === 'ACTIVE' &&
-      (!ea.start_date || ea.start_date <= date) &&
-      (!ea.end_date || ea.end_date >= date)
-    );
+    const validAssignment = employeeAssignments.find((ea) => {
+      const eaUser = idStr(ea.user_id ?? ea.userId);
+      const eaBrand = idStr(ea.brand_id ?? ea.brandId);
+      const eaProc = idStr(ea.process_id ?? ea.processId);
+      const startDt = dateStr(ea.start_date ?? ea.startDate);
+      const endDt = dateStr(ea.end_date ?? ea.endDate);
+      return (
+        eaUser === empId &&
+        eaBrand === targetBrandId &&
+        eaProc === targetProcessId &&
+        ea.status === 'ACTIVE' &&
+        (!startDt || startDt <= date) &&
+        (!endDt || endDt >= date)
+      );
+    });
 
     if (!validAssignment) {
       return { isEligible: false, reason: 'No active brand/process assignment for this date', category: 'NO_ASSIGNMENT' };
@@ -118,14 +153,14 @@ export const employeeEligibilityService = {
       restrictionByUserAndDate
     } = availabilityIndex;
 
-    const userDateKey = `${employee.id}_${date}`;
+    const userDateKey = `${empId}_${date}`;
 
     // 5. Approved Leave Check
     const leave = leaveByUserAndDate.get(userDateKey);
     if (leave) {
       return {
         isEligible: false,
-        reason: `On approved leave (${leave.leave_type})`,
+        reason: `On approved leave (${leave.leave_type ?? leave.leaveType})`,
         category: 'APPROVED_LEAVE',
         leaveDetails: leave
       };
@@ -136,29 +171,35 @@ export const employeeEligibilityService = {
     if (compOff) {
       return {
         isEligible: false,
-        reason: `On approved compensatory off (${compOff.days_used} day)`,
+        reason: `On approved compensatory off (${compOff.days_used ?? compOff.daysUsed} day)`,
         category: 'COMP_OFF',
         compOffDetails: compOff
       };
     }
 
     // 7. Weekly Off Check
-    const userOffs = weeklyOffByUser.get(employee.id) || [];
+    const userOffs = weeklyOffByUser.get(empId) || [];
     let isWeeklyOff = false;
     let weeklyOffReason = '';
 
     for (const wo of userOffs) {
-      if (wo.effective_from && wo.effective_from > date) continue;
-      if (wo.effective_to && wo.effective_to < date) continue;
+      const effFrom = dateStr(wo.effective_from ?? wo.effectiveFrom);
+      const effTo = dateStr(wo.effective_to ?? wo.effectiveTo);
+      const offType = wo.off_type ?? wo.offType;
+      const woDow = wo.day_of_week ?? wo.dayOfWeek;
+      const woDayName = wo.day_name ?? wo.dayName;
 
-      if (['FIXED', 'MULTIPLE_FIXED'].includes(wo.off_type)) {
-        if (wo.day_of_week === dayOfWeek) {
+      if (effFrom && effFrom > date) continue;
+      if (effTo && effTo < date) continue;
+
+      if (['FIXED', 'MULTIPLE_FIXED'].includes(offType)) {
+        if (woDow === dayOfWeek) {
           isWeeklyOff = true;
-          weeklyOffReason = `Configured weekly off (${wo.day_name || DAY_NAMES[dayOfWeek]})`;
+          weeklyOffReason = `Configured weekly off (${woDayName || DAY_NAMES[dayOfWeek]})`;
           break;
         }
-      } else if (wo.off_type === 'ROTATIONAL') {
-        if (wo.day_of_week === dayOfWeek) {
+      } else if (offType === 'ROTATIONAL') {
+        if (woDow === dayOfWeek) {
           isWeeklyOff = true;
           weeklyOffReason = `Rotational weekly off (${wo.pattern || 'Pattern Cycle'})`;
           break;
@@ -177,7 +218,8 @@ export const employeeEligibilityService = {
     // 8. Active Restriction Check
     const restriction = restrictionByUserAndDate.get(userDateKey);
     if (restriction) {
-      if (restriction.restriction_type === 'UNAVAILABLE') {
+      const rType = restriction.restriction_type ?? restriction.restrictionType;
+      if (rType === 'UNAVAILABLE' || rType === 'UNAVAILABLE_DATE') {
         return {
           isEligible: false,
           reason: `Availability restriction: ${restriction.description || 'Unavailable'}`,
@@ -199,4 +241,3 @@ export const employeeEligibilityService = {
     };
   }
 };
-

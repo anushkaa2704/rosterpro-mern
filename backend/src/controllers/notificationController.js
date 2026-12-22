@@ -1,10 +1,10 @@
 import { notificationService } from '../services/notificationService.js';
 
 export const notificationController = {
-  getNotifications: (req, res) => {
+  getNotifications: async (req, res) => {
     try {
       const { limit = 50 } = req.query;
-      const result = notificationService.getNotifications({
+      const result = await notificationService.getNotifications({
         userId: req.user.id,
         role: req.user.role,
         podId: req.user.podId,
@@ -17,10 +17,10 @@ export const notificationController = {
     }
   },
 
-  markRead: (req, res) => {
+  markRead: async (req, res) => {
     try {
       const { id } = req.params;
-      const success = notificationService.markAsRead(id, req.user.id, req.user.role);
+      const success = await notificationService.markAsRead(id, req.user.id, req.user.role);
       return res.json({ success });
     } catch (err) {
       console.error('[notificationController.markRead Error]', err);
@@ -28,9 +28,9 @@ export const notificationController = {
     }
   },
 
-  markAllRead: (req, res) => {
+  markAllRead: async (req, res) => {
     try {
-      const success = notificationService.markAllAsRead(req.user.id, req.user.role, req.user.podId);
+      const success = await notificationService.markAllAsRead(req.user.id, req.user.role, req.user.podId);
       return res.json({ success });
     } catch (err) {
       console.error('[notificationController.markAllRead Error]', err);
@@ -38,6 +38,6 @@ export const notificationController = {
     }
   },
 
-  markAsRead: (req, res) => notificationController.markRead(req, res),
-  markAllAsRead: (req, res) => notificationController.markAllRead(req, res)
+  markAsRead: async (req, res) => notificationController.markRead(req, res),
+  markAllAsRead: async (req, res) => notificationController.markAllRead(req, res)
 };

@@ -1,15 +1,92 @@
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { config } from '../config/index.js';
-import { query } from '../database/db.js';
+import { isMongoConnected } from '../config/mongodb.js';
+import {
+  User,
+  USER_ROLES,
+  Pod,
+  PodMembership,
+  EmployeeAssignment
+} from '../models/index.js';
 import { logAuditEvent } from '../middleware/rbac.js';
+
+const DEMO_EMAIL_BY_ROLE = {
+  ADMIN: 'admin@rosterpro.com',
+  POD_LEAD: 'priya.lead@rosterpro.com',
+  EMPLOYEE: 'rohan.mehta@rosterpro.com'
+};
+
+function ensureMongoReady(res) {
+  if (!isMongoConnected()) {
+    res.status(503).json({
+      success: false,
+      message: 'MongoDB is not connected. Configure MONGODB_URI in backend/.env and restart the server.'
+    });
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Resolve pod details from PodMembership and Pod models.
+ */
+async function resolvePodDetails(userDoc) {
+  let podId = userDoc.podId ? userDoc.podId.toString() : null;
+  let podName = null;
+  let podCode = null;
+  let isLead = Boolean(userDoc.isLead);
+
+  const membership = await PodMembership.findOne({ userId: userDoc._id }).lean();
+  if (membership) {
+    podId = membership.podId ? membership.podId.toString() : podId;
+    isLead = Boolean(membership.isLead);
+  }
+
+  let pod = null;
+  if (podId) {
+    pod = await Pod.findById(podId).select('name code').lean();
+  } else {
+    pod = await Pod.findOne({ leadId: userDoc._id }).select('name code').lean();
+    if (pod) {
+      podId = pod._id.toString();
+      isLead = true;
+    }
+  }
+  if (pod) {
+    podName = pod.name || null;
+    podCode = pod.code || null;
+  }
+
+  return { podId, podName, podCode, isLead };
+}
+
+async function resolveUserAssignments(userId) {
+  const docs = await EmployeeAssignment.find({ userId })
+    .populate('brandId', 'name code operatingCalendar')
+    .populate('processId', 'name code')
+    .lean();
+
+  return docs.map((ea) => ({
+    id: ea._id.toString(),
+    brand_name: ea.brandId?.name || null,
+    brand_code: ea.brandId?.code || null,
+    operating_calendar: ea.brandId?.operatingCalendar || null,
+    process_name: ea.processId?.name || null,
+    process_code: ea.processId?.code || null,
+    assignment_type: ea.assignmentType,
+    is_primary: ea.isPrimary
+  }));
+}
 
 export const authController = {
   /**
-   * Universal Login Endpoint
+   * Universal Login Endpoint (strict bcrypt comparison, no hardcoded fallbacks)
    */
   login: async (req, res) => {
     try {
+      if (!ensureMongoReady(res)) return;
+
       const { email, password } = req.body;
 
       if (!email || !password) {
@@ -19,26 +96,8 @@ export const authController = {
         });
       }
 
-      // Fetch user with role & pod details
-      const user = await query.get(`
-        SELECT 
-          u.id, 
-          u.name, 
-          u.email, 
-          u.password_hash, 
-          u.is_active, 
-          u.status,
-          r.name AS role,
-          r.id AS role_id,
-          pm.pod_id,
-          p.name AS pod_name,
-          pm.is_lead
-        FROM users u
-        JOIN roles r ON u.role_id = r.id
-        LEFT JOIN pod_memberships pm ON u.id = pm.user_id
-        LEFT JOIN pods p ON pm.pod_id = p.id
-        WHERE LOWER(u.email) = LOWER(?)
-      `, [email.trim()]);
+      const normalizedEmail = email.trim().toLowerCase();
+      const user = await User.findOne({ email: normalizedEmail }).select('+passwordHash');
 
       if (!user) {
         return res.status(401).json({
@@ -47,7 +106,7 @@ export const authController = {
         });
       }
 
-      const isDeactivated = user.is_active === 0 || user.is_active === false || user.is_active === '0' || user.status === 'INACTIVE';
+      const isDeactivated = user.isActive === false || user.status === 'INACTIVE';
       if (isDeactivated) {
         return res.status(403).json({
           success: false,
@@ -55,15 +114,7 @@ export const authController = {
         });
       }
 
-      // Verify bcrypt password hash (supports standard admin, lead, and employee demo passwords)
-      let isMatch = bcrypt.compareSync(password, user.password_hash);
-      if (!isMatch && user.role_id === 1 && (password === 'Admin123!' || password === 'AdminPassword123!' || password === 'admin123')) {
-        isMatch = true;
-      } else if (!isMatch && user.role_id === 2 && (password === 'PodLead123!' || password === 'lead123' || password === 'Lead123!')) {
-        isMatch = true;
-      } else if (!isMatch && user.role_id === 3 && (password === 'Employee123!' || password === 'emp123' || password === 'Emp123!')) {
-        isMatch = true;
-      }
+      const isMatch = await bcrypt.compare(password, user.passwordHash);
       if (!isMatch) {
         return res.status(401).json({
           success: false,
@@ -71,35 +122,38 @@ export const authController = {
         });
       }
 
+      const userId = user._id.toString();
+      const { podId, podName, isLead } = await resolvePodDetails(user);
+
       // Generate JWT
       const token = jwt.sign(
-        { userId: user.id, role: user.role },
+        { userId, role: user.role },
         config.jwtSecret,
         { expiresIn: config.jwtExpiresIn }
       );
 
-      // Update user last active timestamp in database
+      // Update user last active timestamp in MongoDB
       try {
-        query.run('UPDATE users SET updated_at = CURRENT_TIMESTAMP WHERE id = ?', [user.id]);
+        await User.updateOne({ _id: user._id }, { $set: { updatedAt: new Date() } });
       } catch (err) {
         console.warn('[Auth Warning] Could not update user last active timestamp:', err.message);
       }
 
-      // Log successful login audit event in database
-      logAuditEvent(user.id, 'LOGIN_SUCCESS', 'AUTH', user.id, `User ${user.email} (${user.role}) logged in successfully`);
+      // Log successful login audit event
+      await logAuditEvent(userId, 'LOGIN_SUCCESS', 'AUTH', userId, `User ${user.email} (${user.role}) logged in successfully`);
 
       return res.json({
         success: true,
         message: 'Login successful.',
         token,
         user: {
-          id: user.id,
+          id: userId,
           name: user.name,
           email: user.email,
           role: user.role,
-          podId: user.pod_id,
-          podName: user.pod_name,
-          isLead: Boolean(user.is_lead)
+          podId,
+          podName,
+          isLead
         }
       });
     } catch (error) {
@@ -114,50 +168,38 @@ export const authController = {
   /**
    * Get Current Authenticated User Profile
    */
-  getMe: (req, res) => {
+  getMe: async (req, res) => {
     try {
-      const user = query.get(`
-        SELECT 
-          u.id, 
-          u.name, 
-          u.email, 
-          u.phone,
-          u.is_active, 
-          u.created_at,
-          r.name AS role,
-          pm.pod_id,
-          p.name AS pod_name,
-          p.code AS pod_code,
-          pm.is_lead
-        FROM users u
-        JOIN roles r ON u.role_id = r.id
-        LEFT JOIN pod_memberships pm ON u.id = pm.user_id
-        LEFT JOIN pods p ON pm.pod_id = p.id
-        WHERE u.id = ?
-      `, [req.user.id]);
+      if (!ensureMongoReady(res)) return;
 
-      // Fetch user's brand & process assignments
-      const assignments = query.all(`
-        SELECT 
-          ea.id,
-          b.name AS brand_name,
-          b.code AS brand_code,
-          b.operating_calendar,
-          p.name AS process_name,
-          p.code AS process_code,
-          ea.assignment_type,
-          ea.is_primary
-        FROM employee_assignments ea
-        JOIN brands b ON ea.brand_id = b.id
-        JOIN processes p ON ea.process_id = p.id
-        WHERE ea.user_id = ?
-      `, [req.user.id]);
+      const user = await User.findById(req.user.id).lean();
+      if (!user) {
+        return res.status(404).json({
+          success: false,
+          message: 'User account not found.'
+        });
+      }
+
+      const { podId, podName, podCode, isLead } = await resolvePodDetails(user);
+      const assignments = await resolveUserAssignments(user._id);
 
       return res.json({
         success: true,
         user: {
-          ...user,
-          isLead: Boolean(user.is_lead),
+          id: user._id.toString(),
+          employeeId: user.employeeId || null,
+          name: user.name,
+          email: user.email,
+          phone: user.phone || null,
+          status: user.status,
+          is_active: Boolean(user.isActive),
+          created_at: user.createdAt,
+          role: user.role,
+          pod_id: podId,
+          pod_name: podName,
+          pod_code: podCode,
+          is_lead: isLead,
+          isLead,
           assignments
         }
       });
@@ -173,8 +215,10 @@ export const authController = {
   /**
    * Logout Endpoint
    */
-  logout: (req, res) => {
-    logAuditEvent(req.user.id, 'LOGOUT', 'AUTH', req.user.id, `User ${req.user.email} logged out`);
+  logout: async (req, res) => {
+    if (req.user) {
+      await logAuditEvent(req.user.id, 'LOGOUT', 'AUTH', req.user.id, `User ${req.user.email} logged out`);
+    }
     return res.json({
       success: true,
       message: 'Logged out successfully.'
@@ -187,29 +231,37 @@ export const authController = {
    */
   demoLogin: async (req, res) => {
     try {
-      const { role } = req.body; // 'ADMIN', 'POD_LEAD', 'EMPLOYEE'
-      let targetUser = null;
+      if (!ensureMongoReady(res)) return;
 
-      if (role === 'ADMIN') {
-        targetUser = query.get("SELECT u.id, u.name, u.email, r.name AS role, r.id AS role_id FROM users u JOIN roles r ON u.role_id = r.id WHERE u.role_id = 1 AND LOWER(u.email) = 'admin@rosterpro.com'")
-          || query.get("SELECT u.id, u.name, u.email, r.name AS role, r.id AS role_id FROM users u JOIN roles r ON u.role_id = r.id WHERE u.role_id = 1 LIMIT 1");
-      } else if (role === 'POD_LEAD') {
-        targetUser = query.get("SELECT u.id, u.name, u.email, r.name AS role, r.id AS role_id, COALESCE(pm.pod_id, p_lead.id) as pod_id FROM users u JOIN roles r ON u.role_id = r.id LEFT JOIN pod_memberships pm ON u.id = pm.user_id LEFT JOIN pods p_lead ON u.id = p_lead.lead_id WHERE u.role_id = 2 AND LOWER(u.email) = 'priya.lead@rosterpro.com'")
-          || query.get("SELECT u.id, u.name, u.email, r.name AS role, r.id AS role_id, COALESCE(pm.pod_id, p_lead.id) as pod_id FROM users u JOIN roles r ON u.role_id = r.id LEFT JOIN pod_memberships pm ON u.id = pm.user_id LEFT JOIN pods p_lead ON u.id = p_lead.lead_id WHERE u.role_id = 2 AND u.is_active = 1 ORDER BY u.id ASC LIMIT 1");
-      } else if (role === 'EMPLOYEE') {
-        targetUser = query.get("SELECT u.id, u.name, u.email, r.name AS role, r.id AS role_id, pm.pod_id FROM users u JOIN roles r ON u.role_id = r.id LEFT JOIN pod_memberships pm ON u.id = pm.user_id WHERE u.role_id = 3 AND LOWER(u.email) = 'rohan.mehta@rosterpro.com'")
-          || query.get("SELECT u.id, u.name, u.email, r.name AS role, r.id AS role_id, pm.pod_id FROM users u JOIN roles r ON u.role_id = r.id LEFT JOIN pod_memberships pm ON u.id = pm.user_id WHERE u.role_id = 3 AND u.is_active = 1 ORDER BY u.id ASC LIMIT 1");
+      const { role } = req.body; // 'ADMIN', 'POD_LEAD', 'EMPLOYEE'
+      if (!USER_ROLES.includes(role)) {
+        return res.status(400).json({
+          success: false,
+          message: `Invalid role '${role}'. Expected one of: ${USER_ROLES.join(', ')}.`
+        });
+      }
+
+      const preferredEmail = DEMO_EMAIL_BY_ROLE[role];
+      let targetUser = await User.findOne({ role, email: preferredEmail }).lean();
+
+      if (!targetUser) {
+        targetUser = await User.findOne({ role, isActive: true, status: { $ne: 'INACTIVE' } })
+          .sort({ createdAt: 1 })
+          .lean();
       }
 
       if (!targetUser) {
         return res.status(404).json({
           success: false,
-          message: `No ${role === 'POD_LEAD' ? 'Pod Lead' : 'Specialist'} account found yet. In Admin Dashboard, click '+ Add Employee' to create one first!`
+          message: `No ${role === 'POD_LEAD' ? 'Pod Lead' : role === 'ADMIN' ? 'Admin' : 'Specialist'} account found yet. Seed the database or create one first!`
         });
       }
 
+      const userId = targetUser._id.toString();
+      const { podId } = await resolvePodDetails(targetUser);
+
       const token = jwt.sign(
-        { userId: targetUser.id, role: targetUser.role },
+        { userId, role: targetUser.role },
         config.jwtSecret,
         { expiresIn: config.jwtExpiresIn }
       );
@@ -219,11 +271,11 @@ export const authController = {
         message: 'Demo login successful.',
         token,
         user: {
-          id: targetUser.id,
+          id: userId,
           name: targetUser.name,
           email: targetUser.email,
           role: targetUser.role,
-          podId: targetUser.pod_id
+          podId
         }
       });
     } catch (error) {

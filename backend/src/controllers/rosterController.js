@@ -1,14 +1,83 @@
-import { query } from '../database/db.js';
+import mongoose from 'mongoose';
+import {
+  Roster,
+  RosterVersion,
+  RosterAssignment,
+  CoverageGap,
+  RosterConflict,
+  PodMembership
+} from '../models/index.js';
 import { rosterInputService } from '../services/roster/rosterInputService.js';
 import { rosterGenerationService } from '../services/roster/rosterGenerationService.js';
 import { rosterValidationService } from '../services/roster/rosterValidationService.js';
 import { logAuditEvent } from '../middleware/rbac.js';
 
+function isValidId(val) {
+  return Boolean(val) && mongoose.Types.ObjectId.isValid(String(val));
+}
+
+function serializeRoster(r, totalAssignments = 0, summary = null) {
+  return {
+    id: r._id.toString(),
+    code: r.code,
+    month: r.month,
+    year: r.year,
+    scope: r.scope,
+    scope_id: r.scopeId || null,
+    status: r.status,
+    current_version: r.currentVersion,
+    generated_by: r.generatedBy?._id?.toString() || r.generatedBy?.toString() || null,
+    generated_by_name: r.generatedBy?.name || null,
+    published_by: r.publishedBy?._id?.toString() || r.publishedBy?.toString() || null,
+    published_by_name: r.publishedBy?.name || null,
+    published_at: r.publishedAt || null,
+    created_at: r.createdAt,
+    updated_at: r.updatedAt,
+    total_assignments: totalAssignments,
+    summary
+  };
+}
+
+function serializeVersion(v) {
+  return {
+    id: v._id.toString(),
+    roster_id: v.rosterId.toString(),
+    version_number: v.versionNumber,
+    status: v.status,
+    summary_json: v.summaryJson ? JSON.stringify(v.summaryJson) : null,
+    summary: v.summaryJson || null,
+    change_summary: v.changeSummary || '',
+    created_by: v.createdBy?._id?.toString() || v.createdBy?.toString() || null,
+    created_by_name: v.createdBy?.name || null,
+    created_at: v.createdAt
+  };
+}
+
+async function resolveTargetVersionId(rosterId, explicitVersionId = null, assignmentId = null) {
+  if (explicitVersionId && isValidId(explicitVersionId)) {
+    return String(explicitVersionId);
+  }
+  if (assignmentId && isValidId(assignmentId)) {
+    const asgn = await RosterAssignment.findById(assignmentId).select('rosterVersionId').lean();
+    if (asgn?.rosterVersionId) return asgn.rosterVersionId.toString();
+  }
+  const latest = await RosterVersion.findOne({ rosterId })
+    .sort({ versionNumber: -1 })
+    .select('_id')
+    .lean();
+  return latest ? latest._id.toString() : null;
+}
+
+function escapeCsv(str) {
+  if (str === null || str === undefined) return '""';
+  return `"${String(str).replace(/"/g, '""')}"`;
+}
+
 export const rosterController = {
   /**
    * Pre-generation Input Validation
    */
-  preValidate: (req, res) => {
+  preValidate: async (req, res) => {
     try {
       const {
         month = new Date().toISOString().slice(0, 7),
@@ -17,11 +86,11 @@ export const rosterController = {
         scopeId = null
       } = req.body;
 
-      const inputData = rosterInputService.fetchInputData({
+      const inputData = await rosterInputService.fetchInputData({
         month,
         year: parseInt(year, 10),
         scope,
-        scopeId: scopeId ? parseInt(scopeId, 10) : null
+        scopeId: scopeId && isValidId(scopeId) ? String(scopeId) : null
       });
 
       const validation = rosterInputService.preValidateInputs(inputData);
@@ -59,7 +128,7 @@ export const rosterController = {
         month,
         year: year ? parseInt(year, 10) : parseInt(month.split('-')[0], 10),
         scope,
-        scopeId: scopeId ? parseInt(scopeId, 10) : null,
+        scopeId: scopeId && isValidId(scopeId) ? String(scopeId) : null,
         generatedBy: req.user.id,
         changeNotes
       });
@@ -71,59 +140,56 @@ export const rosterController = {
       });
     } catch (error) {
       console.error('[rosterController.generateRoster Error]', error);
-      return res.status(400).json({ success: false, message: error.message });
+      const status = error.statusCode || (error.code === 11000 ? 409 : 400);
+      return res.status(status).json({ success: false, message: error.message });
     }
   },
 
   /**
    * Get list of rosters
    */
-  getRosters: (req, res) => {
+  getRosters: async (req, res) => {
     try {
       const { month, scope, status } = req.query;
+      const filter = {};
+      if (month) filter.month = month;
+      if (scope) filter.scope = scope;
+      if (status) filter.status = status;
 
-      let q = `
-        SELECT 
-          r.*,
-          u_gen.name as generated_by_name,
-          u_pub.name as published_by_name,
-          rv.summary_json,
-          (SELECT COUNT(*) FROM roster_assignments WHERE roster_id = r.id AND status != 'CANCELLED') as total_assignments
-        FROM rosters r
-        JOIN users u_gen ON u_gen.id = r.generated_by
-        LEFT JOIN users u_pub ON u_pub.id = r.published_by
-        LEFT JOIN roster_versions rv ON rv.roster_id = r.id AND rv.version_number = r.current_version
-      `;
-      let conditions = [];
-      let params = [];
+      const rosterDocs = await Roster.find(filter)
+        .populate('generatedBy', 'name')
+        .populate('publishedBy', 'name')
+        .sort({ createdAt: -1 })
+        .lean();
 
-      if (month) {
-        conditions.push('r.month = ?');
-        params.push(month);
-      }
-      if (scope) {
-        conditions.push('r.scope = ?');
-        params.push(scope);
-      }
-      if (status) {
-        conditions.push('r.status = ?');
-        params.push(status);
-      }
+      const rosterIds = rosterDocs.map((r) => r._id);
 
-      if (conditions.length > 0) {
-        q += ' WHERE ' + conditions.join(' AND ');
-      }
-      q += ' ORDER BY r.created_at DESC';
+      const [assignmentCounts, versions] = await Promise.all([
+        rosterIds.length
+          ? RosterAssignment.aggregate([
+              { $match: { rosterId: { $in: rosterIds }, status: { $ne: 'CANCELLED' } } },
+              { $group: { _id: '$rosterId', count: { $sum: 1 } } }
+            ])
+          : [],
+        rosterIds.length
+          ? RosterVersion.find({ rosterId: { $in: rosterIds } })
+              .select('rosterId versionNumber summaryJson')
+              .lean()
+          : []
+      ]);
 
-      const rosters = query.all(q, params).map(r => {
-        let summary = null;
-        try {
-          if (r.summary_json) summary = JSON.parse(r.summary_json);
-        } catch (e) {}
-        return {
-          ...r,
-          summary
-        };
+      const countMap = new Map(assignmentCounts.map((c) => [c._id.toString(), c.count]));
+      const summaryMap = new Map(
+        versions.map((v) => [`${v.rosterId.toString()}_${v.versionNumber}`, v.summaryJson || null])
+      );
+
+      const rosters = rosterDocs.map((r) => {
+        const key = r._id.toString();
+        return serializeRoster(
+          r,
+          countMap.get(key) || 0,
+          summaryMap.get(`${key}_${r.currentVersion}`) || null
+        );
       });
 
       return res.json({ success: true, count: rosters.length, rosters });
@@ -136,48 +202,38 @@ export const rosterController = {
   /**
    * Get single roster detail by ID
    */
-  getRosterById: (req, res) => {
+  getRosterById: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      const roster = query.get(`
-        SELECT 
-          r.*,
-          u_gen.name as generated_by_name,
-          u_pub.name as published_by_name
-        FROM rosters r
-        JOIN users u_gen ON u_gen.id = r.generated_by
-        LEFT JOIN users u_pub ON u_pub.id = r.published_by
-        WHERE r.id = ?
-      `, [id]);
+      const { id } = req.params;
+      if (!isValidId(id)) {
+        return res.status(400).json({ success: false, message: 'Invalid roster ID.' });
+      }
 
-      if (!roster) {
+      const rosterDoc = await Roster.findById(id)
+        .populate('generatedBy', 'name')
+        .populate('publishedBy', 'name')
+        .lean();
+
+      if (!rosterDoc) {
         return res.status(404).json({ success: false, message: 'Roster not found.' });
       }
 
-      const versions = query.all(`
-        SELECT 
-          rv.*,
-          u.name as created_by_name
-        FROM roster_versions rv
-        JOIN users u ON u.id = rv.created_by
-        WHERE rv.roster_id = ?
-        ORDER BY rv.version_number DESC
-      `, [id]).map(v => {
-        let summary = null;
-        try {
-          if (v.summary_json) summary = JSON.parse(v.summary_json);
-        } catch (e) {}
-        return {
-          ...v,
-          summary
-        };
-      });
+      const versionDocs = await RosterVersion.find({ rosterId: id })
+        .populate('createdBy', 'name')
+        .sort({ versionNumber: -1 })
+        .lean();
 
-      const currentVersion = versions.find(v => v.version_number === roster.current_version) || versions[0];
+      const versions = versionDocs.map(serializeVersion);
+      const currentVersion =
+        versions.find((v) => v.version_number === rosterDoc.currentVersion) || versions[0] || null;
+      const totalAssignments = await RosterAssignment.countDocuments({
+        rosterId: id,
+        status: { $ne: 'CANCELLED' }
+      });
 
       return res.json({
         success: true,
-        roster,
+        roster: serializeRoster(rosterDoc, totalAssignments, currentVersion?.summary || null),
         currentVersion,
         versions
       });
@@ -190,100 +246,92 @@ export const rosterController = {
   /**
    * Get assignments for a roster
    */
-  getRosterAssignments: (req, res) => {
+  getRosterAssignments: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      const {
-        versionId,
-        date,
-        brandId,
-        processId,
-        podId,
-        userId
-      } = req.query;
+      const { id } = req.params;
+      if (!isValidId(id)) {
+        return res.status(400).json({ success: false, message: 'Invalid roster ID.' });
+      }
 
-      const roster = query.get('SELECT * FROM rosters WHERE id = ?', [id]);
+      const { versionId, date, brandId, processId, podId, userId } = req.query;
+
+      const roster = await Roster.findById(id).select('_id').lean();
       if (!roster) return res.status(404).json({ success: false, message: 'Roster not found.' });
 
-      let targetVersionId = versionId ? parseInt(versionId, 10) : null;
-      if (!targetVersionId) {
-        const curVer = query.get('SELECT id FROM roster_versions WHERE roster_id = ? ORDER BY version_number DESC LIMIT 1', [id]);
-        targetVersionId = curVer?.id;
-      }
-
-      let q = `
-        SELECT 
-          ra.id,
-          ra.roster_id,
-          ra.roster_version_id,
-          ra.user_id,
-          u.name as employee_name,
-          u.name as user_name,
-          u.employee_id,
-          u.email as employee_email,
-          COALESCE(ra.pod_id, pm.pod_id) as pod_id,
-          COALESCE(p.name, pm_p.name, 'Unassigned') as pod_name,
-          ra.brand_id,
-          b.name as brand_name,
-          b.code as brand_code,
-          ra.process_id,
-          pr.name as process_name,
-          pr.code as process_code,
-          ra.date,
-          ra.shift_type,
-          ra.start_time,
-          ra.end_time,
-          ra.source,
-          ra.status
-        FROM roster_assignments ra
-        JOIN users u ON u.id = ra.user_id
-        LEFT JOIN pods p ON p.id = ra.pod_id
-        LEFT JOIN pod_memberships pm ON u.id = pm.user_id
-        LEFT JOIN pods pm_p ON pm.pod_id = pm_p.id
-        JOIN brands b ON b.id = ra.brand_id
-        JOIN processes pr ON pr.id = ra.process_id
-        WHERE ra.roster_id = ? AND ra.status != 'CANCELLED'
-      `;
-      let params = [id];
-
-      if (targetVersionId) {
-        q += ' AND ra.roster_version_id = ?';
-        params.push(targetVersionId);
-      }
+      const targetVersionId = await resolveTargetVersionId(id, versionId);
+      const filter = { rosterId: id, status: { $ne: 'CANCELLED' } };
+      if (targetVersionId) filter.rosterVersionId = targetVersionId;
 
       // RBAC Scoping
       if (req.user.role === 'EMPLOYEE') {
-        q += ' AND ra.user_id = ?';
-        params.push(req.user.id);
+        filter.userId = req.user.id;
       } else if (req.user.role === 'POD_LEAD') {
-        q += ' AND (ra.user_id = ? OR ra.pod_id = ?)';
-        params.push(req.user.id, req.user.podId);
+        const orConds = [{ userId: req.user.id }];
+        if (req.user.podId && isValidId(req.user.podId)) {
+          orConds.push({ podId: req.user.podId });
+        }
+        filter.$or = orConds;
       }
 
-      if (userId) {
-        q += ' AND ra.user_id = ?';
-        params.push(parseInt(userId, 10));
-      }
-      if (date) {
-        q += ' AND ra.date = ?';
-        params.push(date);
-      }
-      if (brandId) {
-        q += ' AND ra.brand_id = ?';
-        params.push(parseInt(brandId, 10));
-      }
-      if (processId) {
-        q += ' AND ra.process_id = ?';
-        params.push(parseInt(processId, 10));
-      }
-      if (podId) {
-        q += ' AND ra.pod_id = ?';
-        params.push(parseInt(podId, 10));
-      }
+      if (userId && isValidId(userId)) filter.userId = userId;
+      if (date) filter.date = date;
+      if (brandId && isValidId(brandId)) filter.brandId = brandId;
+      if (processId && isValidId(processId)) filter.processId = processId;
+      if (podId && isValidId(podId)) filter.podId = podId;
 
-      q += ' ORDER BY ra.date ASC, b.name ASC, u.name ASC';
+      const docs = await RosterAssignment.find(filter)
+        .populate('userId', 'name employeeId email')
+        .populate('podId', 'name')
+        .populate('brandId', 'name code')
+        .populate('processId', 'name code')
+        .lean();
 
-      const assignments = query.all(q, params);
+      const missingPodUserIds = docs
+        .filter((d) => !d.podId && d.userId)
+        .map((d) => d.userId._id);
+      const fallbackMemberships = missingPodUserIds.length
+        ? await PodMembership.find({ userId: { $in: missingPodUserIds } })
+            .populate('podId', 'name')
+            .lean()
+        : [];
+      const fallbackPodMap = new Map(
+        fallbackMemberships.map((m) => [m.userId.toString(), m.podId])
+      );
+
+      const assignments = docs
+        .map((ra) => {
+          const uid = ra.userId?._id?.toString() || null;
+          const resolvedPod = ra.podId || (uid ? fallbackPodMap.get(uid) : null);
+          return {
+            id: ra._id.toString(),
+            roster_id: ra.rosterId.toString(),
+            roster_version_id: ra.rosterVersionId.toString(),
+            user_id: uid,
+            employee_name: ra.userId?.name || null,
+            user_name: ra.userId?.name || null,
+            employee_id: ra.userId?.employeeId || null,
+            employee_email: ra.userId?.email || null,
+            pod_id: resolvedPod?._id?.toString() || null,
+            pod_name: resolvedPod?.name || 'Unassigned',
+            brand_id: ra.brandId?._id?.toString() || null,
+            brand_name: ra.brandId?.name || null,
+            brand_code: ra.brandId?.code || null,
+            process_id: ra.processId?._id?.toString() || null,
+            process_name: ra.processId?.name || null,
+            process_code: ra.processId?.code || null,
+            date: ra.date,
+            shift_type: ra.shiftType,
+            start_time: ra.startTime,
+            end_time: ra.endTime,
+            source: ra.source,
+            status: ra.status
+          };
+        })
+        .sort((a, b) => {
+          if (a.date !== b.date) return a.date.localeCompare(b.date);
+          const brandCmp = (a.brand_name || '').localeCompare(b.brand_name || '');
+          return brandCmp !== 0 ? brandCmp : (a.employee_name || '').localeCompare(b.employee_name || '');
+        });
 
       return res.json({
         success: true,
@@ -299,41 +347,66 @@ export const rosterController = {
   /**
    * Get coverage gaps for a roster
    */
-  getRosterCoverage: (req, res) => {
+  getRosterCoverage: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      const versionId = req.query.versionId ? parseInt(req.query.versionId, 10) : null;
-
-      const roster = query.get('SELECT * FROM rosters WHERE id = ?', [id]);
-      if (!roster) return res.status(404).json({ success: false, message: 'Roster not found.' });
-
-      let targetVersionId = versionId;
-      if (!targetVersionId) {
-        const curVer = query.get('SELECT id FROM roster_versions WHERE roster_id = ? AND version_number = ?', [id, roster.current_version]);
-        targetVersionId = curVer?.id;
+      const { id } = req.params;
+      if (!isValidId(id)) {
+        return res.status(400).json({ success: false, message: 'Invalid roster ID.' });
       }
 
-      const gaps = query.all(`
-        SELECT 
-          rcg.*,
-          b.name as brand_name,
-          p.name as process_name
-        FROM roster_coverage_gaps rcg
-        JOIN brands b ON b.id = rcg.brand_id
-        JOIN processes p ON p.id = rcg.process_id
-        WHERE rcg.roster_version_id = ?
-        ORDER BY rcg.date ASC, b.name ASC
-      `, [targetVersionId]);
+      const roster = await Roster.findById(id).lean();
+      if (!roster) return res.status(404).json({ success: false, message: 'Roster not found.' });
 
-      const version = query.get('SELECT summary_json FROM roster_versions WHERE id = ?', [targetVersionId]);
-      let summary = null;
-      try {
-        if (version?.summary_json) summary = JSON.parse(version.summary_json);
-      } catch (e) {}
+      let targetVersionId = req.query.versionId && isValidId(req.query.versionId)
+        ? String(req.query.versionId)
+        : null;
+      if (!targetVersionId) {
+        const curVer = await RosterVersion.findOne({
+          rosterId: id,
+          versionNumber: roster.currentVersion
+        })
+          .select('_id')
+          .lean();
+        targetVersionId = curVer?._id?.toString() || null;
+      }
+
+      const [gapDocs, versionDoc] = await Promise.all([
+        targetVersionId
+          ? CoverageGap.find({ rosterVersionId: targetVersionId })
+              .populate('brandId', 'name')
+              .populate('processId', 'name')
+              .lean()
+          : [],
+        targetVersionId
+          ? RosterVersion.findById(targetVersionId).select('summaryJson').lean()
+          : null
+      ]);
+
+      const gaps = gapDocs
+        .map((g) => ({
+          id: g._id.toString(),
+          roster_id: g.rosterId.toString(),
+          roster_version_id: g.rosterVersionId.toString(),
+          date: g.date,
+          brand_id: g.brandId?._id?.toString() || null,
+          brand_name: g.brandId?.name || null,
+          process_id: g.processId?._id?.toString() || null,
+          process_name: g.processId?.name || null,
+          required_staffing: g.requiredStaffing,
+          assigned_staffing: g.assignedStaffing,
+          shortage: g.shortage,
+          reason: g.reason,
+          recommendation: g.recommendation,
+          created_at: g.createdAt
+        }))
+        .sort((a, b) => {
+          if (a.date !== b.date) return a.date.localeCompare(b.date);
+          return (a.brand_name || '').localeCompare(b.brand_name || '');
+        });
 
       return res.json({
         success: true,
-        summary,
+        summary: versionDoc?.summaryJson || null,
         gapsCount: gaps.length,
         gaps
       });
@@ -344,139 +417,162 @@ export const rosterController = {
   },
 
   /**
-   * Get conflicts for a roster
+   * Get conflicts for a roster (Conflict Center data)
    */
-  /**
-   * Get conflicts for a roster (Phase 6 Enhanced Conflict Center data)
-   */
-  getRosterConflicts: (req, res) => {
+  getRosterConflicts: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      const versionId = req.query.versionId ? parseInt(req.query.versionId, 10) : null;
-      const { category, severity, status } = req.query;
-
-      const roster = query.get('SELECT * FROM rosters WHERE id = ?', [id]);
-      if (!roster) return res.status(404).json({ success: false, message: 'Roster not found.' });
-
-      let targetVersionId = versionId;
-      if (!targetVersionId) {
-        const curVer = query.get('SELECT id FROM roster_versions WHERE roster_id = ? AND version_number = ?', [id, roster.current_version]);
-        targetVersionId = curVer?.id;
+      const { id } = req.params;
+      if (!isValidId(id)) {
+        return res.status(400).json({ success: false, message: 'Invalid roster ID.' });
       }
 
-      let sql = `
-        SELECT 
-          rc.*,
-          u.name as employee_name,
-          u.employee_id,
-          pm.pod_id,
-          p.name as pod_name,
-          b.name as brand_name,
-          b.code as brand_code,
-          pr.name as process_name,
-          pr.code as process_code
-        FROM roster_conflicts rc
-        LEFT JOIN users u ON u.id = rc.user_id
-        LEFT JOIN pod_memberships pm ON u.id = pm.user_id
-        LEFT JOIN pods p ON pm.pod_id = p.id
-        LEFT JOIN brands b ON b.id = rc.brand_id
-        LEFT JOIN processes pr ON pr.id = rc.process_id
-        WHERE rc.roster_version_id = ?
-      `;
-      const params = [targetVersionId];
+      const { category, severity, status } = req.query;
+      const roster = await Roster.findById(id).lean();
+      if (!roster) return res.status(404).json({ success: false, message: 'Roster not found.' });
 
-      // Pod Lead Scoping: only see conflicts of members in their pod
-      if (req.user.role === 'POD_LEAD') {
-        sql += ` AND pm.pod_id = ?`;
-        params.push(req.user.podId);
+      let targetVersionId = req.query.versionId && isValidId(req.query.versionId)
+        ? String(req.query.versionId)
+        : null;
+      if (!targetVersionId) {
+        const curVer = await RosterVersion.findOne({
+          rosterId: id,
+          versionNumber: roster.currentVersion
+        })
+          .select('_id')
+          .lean();
+        targetVersionId = curVer?._id?.toString() || null;
+      }
+
+      const filter = targetVersionId ? { rosterVersionId: targetVersionId } : { rosterId: id };
+
+      if (req.user.role === 'POD_LEAD' && req.user.podId && isValidId(req.user.podId)) {
+        const podUserIds = await PodMembership.distinct('userId', { podId: req.user.podId });
+        filter.userId = { $in: podUserIds };
       } else if (req.user.role === 'EMPLOYEE') {
-        sql += ` AND rc.user_id = ?`;
-        params.push(req.user.id);
+        filter.userId = req.user.id;
       }
 
       if (severity && severity !== 'ALL') {
-        sql += ` AND rc.severity = ?`;
-        params.push(severity);
+        filter.severity = severity;
       }
-
       if (status && status !== 'ALL') {
-        sql += ` AND (rc.status = ? OR (rc.status IS NULL AND ? = 'OPEN'))`;
-        params.push(status, status);
+        filter.status = status;
       }
 
-      sql += ` ORDER BY rc.severity DESC, rc.date ASC`;
+      const rawDocs = await RosterConflict.find(filter)
+        .populate('userId', 'name employeeId')
+        .populate('brandId', 'name code')
+        .populate('processId', 'name code')
+        .lean();
 
-      const rawConflicts = query.all(sql, params);
+      const conflictUserIds = rawDocs.filter((c) => c.userId).map((c) => c.userId._id);
+      const memberships = conflictUserIds.length
+        ? await PodMembership.find({ userId: { $in: conflictUserIds } })
+            .populate('podId', 'name')
+            .lean()
+        : [];
+      const membershipMap = new Map(memberships.map((m) => [m.userId.toString(), m]));
 
-      // Enhance with categories and suggested resolutions
-      const conflicts = rawConflicts.map(c => {
-        let cat = 'CRITICAL';
-        if (['LEAVE_OVERLAP', 'COMPOFF_OVERLAP', 'WEEKLY_OFF_OVERLAP', 'PENDING_LEAVE_RISK'].includes(c.conflict_type)) {
-          cat = 'AVAILABILITY';
-        } else if (['INVALID_ASSIGNMENT', 'DOUBLE_BOOKING', 'INACTIVE_USER'].includes(c.conflict_type)) {
-          cat = 'ASSIGNMENT';
-        } else if (['CLOSED_DAY_ASSIGNMENT'].includes(c.conflict_type)) {
-          cat = 'CALENDAR';
-        } else if (['UNDERSTAFFED'].includes(c.conflict_type)) {
-          cat = 'STAFFING';
-        }
-
-        let suggestion = c.suggested_resolution;
-        if (!suggestion) {
-          switch (c.conflict_type) {
-            case 'LEAVE_OVERLAP':
-              suggestion = 'Replace employee with an eligible active specialist or remove assignment.';
-              break;
-            case 'WEEKLY_OFF_OVERLAP':
-              suggestion = 'Reassign shift to another active specialist not scheduled on their weekly off.';
-              break;
-            case 'DOUBLE_BOOKING':
-              suggestion = 'Remove duplicate shift assignment so specialist only works one shift per date.';
-              break;
-            case 'CLOSED_DAY_ASSIGNMENT':
-              suggestion = 'Remove assignment as operating schedule specifies closed status.';
-              break;
-            case 'INVALID_ASSIGNMENT':
-              suggestion = 'Verify active brand-process certification or assign qualified specialist.';
-              break;
-            case 'UNDERSTAFFED':
-              suggestion = 'Assign an additional eligible specialist from available pod capacity to satisfy minimum staffing.';
-              break;
-            case 'PENDING_LEAVE_RISK':
-              suggestion = 'Review and resolve pending leave application to secure scheduling certainty.';
-              break;
-            case 'EXCESSIVE_CONSECUTIVE_DAYS':
-              suggestion = 'Rebalance shift to provide an off-day and prevent consecutive day fatigue.';
-              break;
-            default:
-              suggestion = 'Review assignment and verify constraint compliance.';
+      const conflicts = rawDocs
+        .map((c) => {
+          const ct = c.conflictType;
+          let cat = 'CRITICAL';
+          if (['LEAVE_OVERLAP', 'COMPOFF_OVERLAP', 'WEEKLY_OFF_OVERLAP', 'PENDING_LEAVE_RISK'].includes(ct)) {
+            cat = 'AVAILABILITY';
+          } else if (['INVALID_ASSIGNMENT', 'DOUBLE_BOOKING', 'INACTIVE_USER'].includes(ct)) {
+            cat = 'ASSIGNMENT';
+          } else if (ct === 'CLOSED_DAY_ASSIGNMENT') {
+            cat = 'CALENDAR';
+          } else if (ct === 'UNDERSTAFFED') {
+            cat = 'STAFFING';
           }
-        }
 
-        return {
-          ...c,
-          category: cat,
-          suggested_resolution: suggestion,
-          status: c.status || 'OPEN'
-        };
-      });
+          let suggestion = c.suggestedResolution;
+          if (!suggestion) {
+            switch (ct) {
+              case 'LEAVE_OVERLAP':
+                suggestion = 'Replace employee with an eligible active specialist or remove assignment.';
+                break;
+              case 'WEEKLY_OFF_OVERLAP':
+                suggestion = 'Reassign shift to another active specialist not scheduled on their weekly off.';
+                break;
+              case 'DOUBLE_BOOKING':
+                suggestion = 'Remove duplicate shift assignment so specialist only works one shift per date.';
+                break;
+              case 'CLOSED_DAY_ASSIGNMENT':
+                suggestion = 'Remove assignment as operating schedule specifies closed status.';
+                break;
+              case 'INVALID_ASSIGNMENT':
+                suggestion = 'Verify active brand-process certification or assign qualified specialist.';
+                break;
+              case 'UNDERSTAFFED':
+                suggestion = 'Assign an additional eligible specialist from available pod capacity to satisfy minimum staffing.';
+                break;
+              case 'PENDING_LEAVE_RISK':
+                suggestion = 'Review and resolve pending leave application to secure scheduling certainty.';
+                break;
+              case 'EXCESSIVE_CONSECUTIVE_DAYS':
+                suggestion = 'Rebalance shift to provide an off-day and prevent consecutive day fatigue.';
+                break;
+              default:
+                suggestion = 'Review assignment and verify constraint compliance.';
+            }
+          }
 
-      // Filter by category if requested
-      const filtered = category && category !== 'ALL'
-        ? conflicts.filter(c => c.category === category || (category === 'CRITICAL' && c.severity === 'CRITICAL'))
-        : conflicts;
+          const uid = c.userId?._id?.toString() || null;
+          const m = uid ? membershipMap.get(uid) : null;
+
+          return {
+            id: c._id.toString(),
+            roster_id: c.rosterId.toString(),
+            roster_version_id: c.rosterVersionId.toString(),
+            date: c.date,
+            user_id: uid,
+            employee_name: c.userId?.name || null,
+            employee_id: c.userId?.employeeId || null,
+            pod_id: m?.podId?._id?.toString() || null,
+            pod_name: m?.podId?.name || null,
+            brand_id: c.brandId?._id?.toString() || null,
+            brand_name: c.brandId?.name || null,
+            brand_code: c.brandId?.code || null,
+            process_id: c.processId?._id?.toString() || null,
+            process_name: c.processId?.name || null,
+            process_code: c.processId?.code || null,
+            conflict_type: ct,
+            severity: c.severity,
+            description: c.description,
+            category: cat,
+            suggested_resolution: suggestion,
+            status: c.status || 'OPEN',
+            resolved_at: c.resolvedAt || null,
+            resolved_by: c.resolvedBy?.toString() || null,
+            resolution_notes: c.resolutionNotes || null,
+            created_at: c.createdAt
+          };
+        })
+        .sort((a, b) => {
+          const sevCmp = (b.severity || '').localeCompare(a.severity || '');
+          return sevCmp !== 0 ? sevCmp : a.date.localeCompare(b.date);
+        });
+
+      const filtered =
+        category && category !== 'ALL'
+          ? conflicts.filter(
+              (c) => c.category === category || (category === 'CRITICAL' && c.severity === 'CRITICAL')
+            )
+          : conflicts;
 
       return res.json({
         success: true,
         totalConflicts: conflicts.length,
-        hardViolations: conflicts.filter(c => c.severity === 'CRITICAL'),
-        warnings: conflicts.filter(c => c.severity === 'WARNING'),
-        suggestions: conflicts.filter(c => c.severity === 'SUGGESTION'),
-        criticalCount: conflicts.filter(c => c.severity === 'CRITICAL').length,
-        staffingCount: conflicts.filter(c => c.category === 'STAFFING').length,
-        availabilityCount: conflicts.filter(c => c.category === 'AVAILABILITY').length,
-        assignmentCount: conflicts.filter(c => c.category === 'ASSIGNMENT').length,
-        calendarCount: conflicts.filter(c => c.category === 'CALENDAR').length,
+        hardViolations: conflicts.filter((c) => c.severity === 'CRITICAL'),
+        warnings: conflicts.filter((c) => c.severity === 'WARNING'),
+        suggestions: conflicts.filter((c) => c.severity === 'SUGGESTION'),
+        criticalCount: conflicts.filter((c) => c.severity === 'CRITICAL').length,
+        staffingCount: conflicts.filter((c) => c.category === 'STAFFING').length,
+        availabilityCount: conflicts.filter((c) => c.category === 'AVAILABILITY').length,
+        assignmentCount: conflicts.filter((c) => c.category === 'ASSIGNMENT').length,
+        calendarCount: conflicts.filter((c) => c.category === 'CALENDAR').length,
         conflicts: filtered
       });
     } catch (error) {
@@ -486,31 +582,31 @@ export const rosterController = {
   },
 
   /**
-   * Resolve a Conflict (Phase 6 Human Control)
+   * Resolve a Conflict
    */
-  resolveConflict: (req, res) => {
+  resolveConflict: async (req, res) => {
     try {
-      const conflictId = parseInt(req.params.conflictId, 10);
+      const { conflictId } = req.params;
+      if (!isValidId(conflictId)) {
+        return res.status(400).json({ success: false, message: 'Invalid conflict ID.' });
+      }
       const { notes = 'Resolved by administrator' } = req.body;
 
-      const conflict = query.get('SELECT * FROM roster_conflicts WHERE id = ?', [conflictId]);
+      const conflict = await RosterConflict.findById(conflictId);
       if (!conflict) return res.status(404).json({ success: false, message: 'Conflict record not found.' });
 
-      query.run(`
-        UPDATE roster_conflicts 
-        SET status = 'RESOLVED',
-            resolution_notes = ?,
-            resolved_by = ?,
-            resolved_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `, [notes, req.user.id, conflictId]);
+      conflict.status = 'RESOLVED';
+      conflict.resolutionNotes = notes;
+      conflict.resolvedBy = req.user.id;
+      conflict.resolvedAt = new Date();
+      await conflict.save();
 
-      logAuditEvent(
+      await logAuditEvent(
         req.user.id,
         'RESOLVE_CONFLICT',
         'ROSTER_CONFLICT',
         conflictId,
-        `Resolved conflict #${conflictId} (${conflict.conflict_type}) on ${conflict.date}: ${notes}`,
+        `Resolved conflict #${conflictId} (${conflict.conflictType}) on ${conflict.date}: ${notes}`,
         'OPEN',
         'RESOLVED',
         notes
@@ -524,33 +620,34 @@ export const rosterController = {
   },
 
   /**
-   * Dismiss a Warning Conflict (Phase 6)
+   * Dismiss a Warning Conflict
    */
-  dismissConflict: (req, res) => {
+  dismissConflict: async (req, res) => {
     try {
-      const conflictId = parseInt(req.params.conflictId, 10);
+      const { conflictId } = req.params;
+      if (!isValidId(conflictId)) {
+        return res.status(400).json({ success: false, message: 'Invalid conflict ID.' });
+      }
       const { notes = 'Acknowledged and dismissed' } = req.body;
 
-      const conflict = query.get('SELECT * FROM roster_conflicts WHERE id = ?', [conflictId]);
+      const conflict = await RosterConflict.findById(conflictId);
       if (!conflict) return res.status(404).json({ success: false, message: 'Conflict record not found.' });
 
       if (conflict.severity === 'CRITICAL') {
         return res.status(400).json({
           success: false,
-          message: 'Critical hard violations cannot be dismissed. They must be resolved through schedule modification or employee swap.'
+          message:
+            'Critical hard violations cannot be dismissed. They must be resolved through schedule modification or employee swap.'
         });
       }
 
-      query.run(`
-        UPDATE roster_conflicts 
-        SET status = 'DISMISSED',
-            resolution_notes = ?,
-            resolved_by = ?,
-            resolved_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `, [notes, req.user.id, conflictId]);
+      conflict.status = 'DISMISSED';
+      conflict.resolutionNotes = notes;
+      conflict.resolvedBy = req.user.id;
+      conflict.resolvedAt = new Date();
+      await conflict.save();
 
-      logAuditEvent(
+      await logAuditEvent(
         req.user.id,
         'DISMISS_CONFLICT',
         'ROSTER_CONFLICT',
@@ -569,97 +666,46 @@ export const rosterController = {
   },
 
   /**
-   * Export Roster Assignments as CSV Matrix with Dates on Columns (Phase 6)
+   * Export Roster Assignments as CSV Matrix with Dates on Columns
    */
-  exportAssignments: (req, res) => {
+  exportAssignments: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      const { versionId, podId, brandId, processId, userId, employeeId } = req.query;
-
-      const roster = query.get('SELECT * FROM rosters WHERE id = ?', [id]);
-      if (!roster) return res.status(404).json({ success: false, message: 'Roster not found.' });
-
-      let targetVersionId = versionId ? parseInt(versionId, 10) : null;
-      if (!targetVersionId) {
-        const curVer = query.get('SELECT id FROM roster_versions WHERE roster_id = ? ORDER BY version_number DESC LIMIT 1', [id]);
-        targetVersionId = curVer?.id;
+      const { id } = req.params;
+      if (!isValidId(id)) {
+        return res.status(400).json({ success: false, message: 'Invalid roster ID.' });
       }
 
+      const { versionId, podId, brandId, processId, userId, employeeId } = req.query;
+      const roster = await Roster.findById(id).lean();
+      if (!roster) return res.status(404).json({ success: false, message: 'Roster not found.' });
+
+      const targetVersionId = await resolveTargetVersionId(id, versionId);
       if (!targetVersionId) {
         return res.status(404).json({ success: false, message: 'No roster version found to export.' });
       }
 
-      let sql = `
-        SELECT 
-          ra.id,
-          ra.roster_version_id,
-          ra.user_id,
-          u.name as employee_name,
-          u.name as user_name,
-          u.employee_id,
-          COALESCE(ra.pod_id, pm.pod_id) as pod_id,
-          COALESCE(p.name, pm_p.name, 'Unassigned') as pod_name,
-          ra.brand_id,
-          b.name as brand_name,
-          b.code as brand_code,
-          ra.process_id,
-          pr.name as process_name,
-          pr.code as process_code,
-          ra.date,
-          ra.shift_type,
-          ra.start_time,
-          ra.end_time,
-          ra.source,
-          ra.status
-        FROM roster_assignments ra
-        JOIN users u ON u.id = ra.user_id
-        LEFT JOIN pods p ON p.id = ra.pod_id
-        LEFT JOIN pod_memberships pm ON u.id = pm.user_id
-        LEFT JOIN pods pm_p ON pm.pod_id = pm_p.id
-        JOIN brands b ON b.id = ra.brand_id
-        JOIN processes pr ON pr.id = ra.process_id
-        WHERE ra.roster_version_id = ? AND ra.status != 'CANCELLED'
-      `;
-      const params = [targetVersionId];
-
-      // RBAC Scoping
-      if (req.user.role === 'POD_LEAD') {
-        sql += ` AND (pm.pod_id = ? OR ra.pod_id = ?)`;
-        params.push(req.user.podId, req.user.podId);
-      } else if (req.user.role === 'EMPLOYEE') {
-        sql += ` AND ra.user_id = ?`;
-        params.push(req.user.id);
-      } else if (podId && podId !== 'ALL') {
-        const pIdInt = parseInt(podId, 10);
-        sql += ` AND (pm.pod_id = ? OR ra.pod_id = ?)`;
-        params.push(pIdInt, pIdInt);
+      const filter = { rosterVersionId: targetVersionId, status: { $ne: 'CANCELLED' } };
+      if (req.user.role === 'EMPLOYEE') {
+        filter.userId = req.user.id;
+      } else if (req.user.role === 'POD_LEAD' && req.user.podId && isValidId(req.user.podId)) {
+        filter.podId = req.user.podId;
+      } else if (podId && podId !== 'ALL' && isValidId(podId)) {
+        filter.podId = podId;
       }
-
-      if (brandId && brandId !== 'ALL') {
-        sql += ` AND ra.brand_id = ?`;
-        params.push(parseInt(brandId, 10));
-      }
-      if (processId && processId !== 'ALL') {
-        sql += ` AND ra.process_id = ?`;
-        params.push(parseInt(processId, 10));
-      }
-
+      if (brandId && brandId !== 'ALL' && isValidId(brandId)) filter.brandId = brandId;
+      if (processId && processId !== 'ALL' && isValidId(processId)) filter.processId = processId;
       const targetUserId = userId || employeeId;
-      if (targetUserId && targetUserId !== 'ALL') {
-        sql += ` AND ra.user_id = ?`;
-        params.push(parseInt(targetUserId, 10));
+      if (targetUserId && targetUserId !== 'ALL' && isValidId(targetUserId)) {
+        filter.userId = targetUserId;
       }
 
-      sql += ` ORDER BY u.name ASC, ra.date ASC`;
-      const rows = query.all(sql, params);
+      const rows = await RosterAssignment.find(filter)
+        .populate('userId', 'name employeeId')
+        .populate('podId', 'name')
+        .populate('brandId', 'name code')
+        .populate('processId', 'name code')
+        .lean();
 
-      const escapeCsv = (str) => {
-        if (str === null || str === undefined) return '""';
-        const s = String(str).replace(/"/g, '""');
-        return `"${s}"`;
-      };
-
-      // Generate Dates List for the Month (Dates as Columns)
       const [yearStr, monthStr] = roster.month.split('-');
       const year = parseInt(yearStr, 10);
       const monthIndex = parseInt(monthStr, 10) - 1;
@@ -669,37 +715,37 @@ export const rosterController = {
       const dayHeaders = [];
       const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
       for (let d = 1; d <= daysCount; d++) {
-        const dStr = String(d).padStart(2, '0');
-        const dateKey = `${roster.month}-${dStr}`;
-        const dayOfWeek = weekdays[new Date(year, monthIndex, d).getDay()];
+        const dateKey = `${roster.month}-${String(d).padStart(2, '0')}`;
         dayKeys.push(dateKey);
-        dayHeaders.push(`${dateKey} (${dayOfWeek})`);
+        dayHeaders.push(`${dateKey} (${weekdays[new Date(year, monthIndex, d).getDay()]})`);
       }
 
-      // Group assignments by Employee (user_id)
       const employeeMap = new Map();
-      rows.forEach(r => {
-        if (!employeeMap.has(r.user_id)) {
-          employeeMap.set(r.user_id, {
-            name: r.employee_name,
-            employeeId: r.employee_id || `EMP-${r.user_id}`,
-            podName: r.pod_name || 'Unassigned',
-            brandName: r.brand_name || '',
-            processName: r.process_name || '',
+      rows.forEach((r) => {
+        const uid = r.userId?._id?.toString();
+        if (!uid) return;
+        if (!employeeMap.has(uid)) {
+          employeeMap.set(uid, {
+            name: r.userId.name,
+            employeeId: r.userId.employeeId || `EMP-${uid.slice(-4)}`,
+            podName: r.podId?.name || 'Unassigned',
+            brandName: r.brandId?.name || '',
+            processName: r.processId?.name || '',
             shiftsByDate: {},
             totalShifts: 0
           });
         }
-        const emp = employeeMap.get(r.user_id);
-        const shiftTag = `${r.brand_code || r.brand_name}: ${r.process_code || r.process_name} (${r.start_time}-${r.end_time})${r.source?.includes('MANUAL') ? ' [M]' : ''}`;
-        if (!emp.shiftsByDate[r.date]) {
-          emp.shiftsByDate[r.date] = [];
-        }
+        const emp = employeeMap.get(uid);
+        const shiftTag = `${r.brandId?.code || r.brandId?.name}: ${r.processId?.code || r.processId?.name} (${r.startTime}-${r.endTime})${r.source?.includes('MANUAL') ? ' [M]' : ''}`;
+        if (!emp.shiftsByDate[r.date]) emp.shiftsByDate[r.date] = [];
         emp.shiftsByDate[r.date].push(shiftTag);
         emp.totalShifts += 1;
       });
 
-      // Build Matrix CSV Header & Rows
+      const sortedEmployees = Array.from(employeeMap.values()).sort((a, b) =>
+        a.name.localeCompare(b.name)
+      );
+
       const headers = [
         'Employee Name',
         'Employee ID',
@@ -710,12 +756,10 @@ export const rosterController = {
         'Total Shifts'
       ];
 
-      const csvDataRows = Array.from(employeeMap.values()).map(emp => {
-        const dateCells = dayKeys.map(dateKey => {
-          const shifts = emp.shiftsByDate[dateKey];
-          return escapeCsv(shifts && shifts.length > 0 ? shifts.join(' | ') : 'OFF');
-        });
-
+      const csvDataRows = sortedEmployees.map((emp) => {
+        const dateCells = dayKeys.map((dk) =>
+          escapeCsv(emp.shiftsByDate[dk]?.length ? emp.shiftsByDate[dk].join(' | ') : 'OFF')
+        );
         return [
           escapeCsv(emp.name),
           escapeCsv(emp.employeeId),
@@ -727,13 +771,10 @@ export const rosterController = {
         ].join(',');
       });
 
-      // Summary Row: Daily Active Staffing Count across all dates
-      const dailyActiveCounts = dayKeys.map(dateKey => {
+      const dailyActiveCounts = dayKeys.map((dk) => {
         let count = 0;
-        employeeMap.forEach(emp => {
-          if (emp.shiftsByDate[dateKey] && emp.shiftsByDate[dateKey].length > 0) {
-            count += emp.shiftsByDate[dateKey].length;
-          }
+        sortedEmployees.forEach((emp) => {
+          if (emp.shiftsByDate[dk]?.length) count += emp.shiftsByDate[dk].length;
         });
         return escapeCsv(count);
       });
@@ -748,19 +789,14 @@ export const rosterController = {
         escapeCsv(rows.length)
       ].join(',');
 
-      // Prepend UTF-8 BOM (\uFEFF) so Microsoft Excel opens it directly with correct columns
-      const csvContent = '\uFEFF' + [
-        headers.join(','),
-        ...csvDataRows,
-        summaryRow
-      ].join('\r\n');
+      const csvContent = '\uFEFF' + [headers.join(','), ...csvDataRows, summaryRow].join('\r\n');
 
-      logAuditEvent(
+      await logAuditEvent(
         req.user.id,
         'EXPORT_ROSTER_CSV',
         'ROSTER',
         id,
-        `Exported monthly matrix CSV for roster #${id} (${employeeMap.size} staff, ${rows.length} shifts)`
+        `Exported monthly matrix CSV for roster #${id} (${sortedEmployees.length} staff, ${rows.length} shifts)`
       );
 
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -773,77 +809,70 @@ export const rosterController = {
   },
 
   /**
-   * Export Coverage & Shortage Report as CSV (Phase 6)
+   * Export Coverage & Shortage Report as CSV
    */
-  exportCoverageReport: (req, res) => {
+  exportCoverageReport: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      const { versionId } = req.query;
-
-      const roster = query.get('SELECT * FROM rosters WHERE id = ?', [id]);
-      if (!roster) return res.status(404).json({ success: false, message: 'Roster not found.' });
-
-      let targetVersionId = versionId ? parseInt(versionId, 10) : null;
-      if (!targetVersionId) {
-        const curVer = query.get('SELECT id FROM roster_versions WHERE roster_id = ? ORDER BY version_number DESC LIMIT 1', [id]);
-        targetVersionId = curVer?.id;
+      const { id } = req.params;
+      if (!isValidId(id)) {
+        return res.status(400).json({ success: false, message: 'Invalid roster ID.' });
       }
 
+      const roster = await Roster.findById(id).lean();
+      if (!roster) return res.status(404).json({ success: false, message: 'Roster not found.' });
+
+      const targetVersionId = await resolveTargetVersionId(id, req.query.versionId);
       if (!targetVersionId) {
         return res.status(404).json({ success: false, message: 'No roster version found to export coverage.' });
       }
 
-      const gaps = query.all(`
-        SELECT 
-          g.date,
-          b.name as brand_name,
-          pr.name as process_name,
-          g.required_staffing,
-          g.assigned_staffing,
-          g.shortage,
-          g.reason,
-          g.recommendation
-        FROM roster_coverage_gaps g
-        JOIN brands b ON b.id = g.brand_id
-        JOIN processes pr ON pr.id = g.process_id
-        WHERE g.roster_version_id = ?
-        ORDER BY g.date ASC, b.name ASC
-      `, [targetVersionId]);
+      const gapDocs = await CoverageGap.find({ rosterVersionId: targetVersionId })
+        .populate('brandId', 'name')
+        .populate('processId', 'name')
+        .lean();
 
-      const headers = ['Date', 'Brand', 'Process', 'Required Staffing', 'Assigned Staffing', 'Shortage', 'Operational Reason', 'Actionable Recommendation'];
-      const escapeCsv = (str) => {
-        if (str === null || str === undefined) return '""';
-        const s = String(str).replace(/"/g, '""');
-        return `"${s}"`;
-      };
+      gapDocs.sort((a, b) => {
+        if (a.date !== b.date) return a.date.localeCompare(b.date);
+        return (a.brandId?.name || '').localeCompare(b.brandId?.name || '');
+      });
 
+      const headers = [
+        'Date',
+        'Brand',
+        'Process',
+        'Required Staffing',
+        'Assigned Staffing',
+        'Shortage',
+        'Operational Reason',
+        'Actionable Recommendation'
+      ];
       const csvRows = [
         headers.join(','),
-        ...gaps.map(g => [
-          escapeCsv(g.date),
-          escapeCsv(g.brand_name),
-          escapeCsv(g.process_name),
-          g.required_staffing,
-          g.assigned_staffing,
-          g.shortage,
-          escapeCsv(g.reason),
-          escapeCsv(g.recommendation)
-        ].join(','))
+        ...gapDocs.map((g) =>
+          [
+            escapeCsv(g.date),
+            escapeCsv(g.brandId?.name || ''),
+            escapeCsv(g.processId?.name || ''),
+            g.requiredStaffing,
+            g.assignedStaffing,
+            g.shortage,
+            escapeCsv(g.reason),
+            escapeCsv(g.recommendation)
+          ].join(',')
+        )
       ];
 
-      const csvContent = csvRows.join('\r\n');
-
-      logAuditEvent(
+      await logAuditEvent(
         req.user.id,
         'EXPORT_COVERAGE_CSV',
         'ROSTER',
         id,
-        `Exported coverage report CSV for roster #${id} (${gaps.length} gaps)`
+        `Exported coverage report CSV for roster #${id} (${gapDocs.length} gaps)`
       );
 
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="roster_${roster.month}_coverage_report.csv"`);
-      return res.status(200).send(csvContent);
+      return res.status(200).send(csvRows.join('\r\n'));
     } catch (error) {
       console.error('[rosterController.exportCoverageReport Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to export coverage report CSV.' });
@@ -853,24 +882,41 @@ export const rosterController = {
   /**
    * Validate a roster version
    */
-  validateRoster: (req, res) => {
+  validateRoster: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      const versionId = req.body.versionId ? parseInt(req.body.versionId, 10) : null;
-
-      const roster = query.get('SELECT * FROM rosters WHERE id = ?', [id]);
-      if (!roster) return res.status(404).json({ success: false, message: 'Roster not found.' });
-
-      let targetVersionId = versionId;
-      if (!targetVersionId) {
-        const curVer = query.get('SELECT id FROM roster_versions WHERE roster_id = ? AND version_number = ?', [id, roster.current_version]);
-        targetVersionId = curVer?.id;
+      const { id } = req.params;
+      if (!isValidId(id)) {
+        return res.status(400).json({ success: false, message: 'Invalid roster ID.' });
       }
 
-      const result = rosterValidationService.validateVersion({
+      const roster = await Roster.findById(id).lean();
+      if (!roster) return res.status(404).json({ success: false, message: 'Roster not found.' });
+
+      let targetVersionId = req.body.versionId && isValidId(req.body.versionId)
+        ? String(req.body.versionId)
+        : null;
+      if (!targetVersionId) {
+        const curVer = await RosterVersion.findOne({
+          rosterId: id,
+          versionNumber: roster.currentVersion
+        })
+          .select('_id')
+          .lean();
+        targetVersionId = curVer?._id?.toString() || null;
+      }
+
+      const result = await rosterValidationService.validateVersion({
         rosterId: id,
         versionId: targetVersionId
       });
+
+      await logAuditEvent(
+        req.user.id,
+        'VALIDATE_ROSTER',
+        'ROSTER',
+        id,
+        `Validated roster #${id} (valid for publish: ${result.isValidForPublish})`
+      );
 
       return res.json(result);
     } catch (error) {
@@ -882,31 +928,26 @@ export const rosterController = {
   /**
    * Publish a roster version
    */
-  publishRoster: (req, res) => {
+  publishRoster: async (req, res) => {
     try {
       if (req.user?.role !== 'ADMIN') {
-        return res.status(403).json({ success: false, message: 'Super Admin authorization required to publish rosters.' });
+        return res.status(403).json({
+          success: false,
+          message: 'Super Admin authorization required to publish rosters.'
+        });
       }
 
-      const id = parseInt(req.params.id, 10);
-      const { versionId, notes = '' } = req.body;
+      const { id } = req.params;
+      if (!isValidId(id)) {
+        return res.status(400).json({ success: false, message: 'Invalid roster ID.' });
+      }
 
-      const roster = query.get('SELECT * FROM rosters WHERE id = ?', [id]);
+      const { versionId, notes = '' } = req.body;
+      const roster = await Roster.findById(id).lean();
       if (!roster) return res.status(404).json({ success: false, message: 'Roster not found.' });
 
-      let targetVersionId = versionId ? parseInt(versionId, 10) : null;
-      if (!targetVersionId) {
-        if (assignmentId) {
-          const asgn = query.get('SELECT roster_version_id FROM roster_assignments WHERE id = ?', [assignmentId]);
-          if (asgn?.roster_version_id) targetVersionId = asgn.roster_version_id;
-        }
-      }
-      if (!targetVersionId) {
-        const curVer = query.get('SELECT id FROM roster_versions WHERE roster_id = ? ORDER BY version_number DESC LIMIT 1', [id]);
-        targetVersionId = curVer?.id;
-      }
-
-      const result = rosterValidationService.publishVersion({
+      const targetVersionId = await resolveTargetVersionId(id, versionId);
+      const result = await rosterValidationService.publishVersion({
         rosterId: id,
         versionId: targetVersionId,
         publishedBy: req.user.id,
@@ -923,46 +964,38 @@ export const rosterController = {
   /**
    * Modify assignment (Add, Swap, or Remove)
    */
-  modifyAssignment: (req, res) => {
+  modifyAssignment: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      const assignmentId = req.params.assignmentId ? parseInt(req.params.assignmentId, 10) : null;
+      const { id } = req.params;
+      const assignmentId = req.params.assignmentId || null;
+      if (!isValidId(id)) {
+        return res.status(400).json({ success: false, message: 'Invalid roster ID.' });
+      }
+
       const {
         versionId,
-        action = 'REPLACE', // 'ADD', 'REPLACE', 'REMOVE'
-        userId,
+        action = 'REPLACE',
         brandId,
         processId,
         date,
         reason = 'Supervisor shift adjustment'
       } = req.body;
 
-      const roster = query.get('SELECT * FROM rosters WHERE id = ?', [id]);
+      const roster = await Roster.findById(id).lean();
       if (!roster) return res.status(404).json({ success: false, message: 'Roster not found.' });
 
-      let targetVersionId = versionId ? parseInt(versionId, 10) : null;
-      if (!targetVersionId) {
-        if (assignmentId) {
-          const asgn = query.get('SELECT roster_version_id FROM roster_assignments WHERE id = ?', [assignmentId]);
-          if (asgn?.roster_version_id) targetVersionId = asgn.roster_version_id;
-        }
-      }
-      if (!targetVersionId) {
-        const curVer = query.get('SELECT id FROM roster_versions WHERE roster_id = ? ORDER BY version_number DESC LIMIT 1', [id]);
-        targetVersionId = curVer?.id;
-      }
-
+      const targetVersionId = await resolveTargetVersionId(id, versionId, assignmentId);
       const rawUserId = req.body.userId || req.body.replacementUserId;
-      const targetUserId = rawUserId ? parseInt(rawUserId, 10) : null;
+      const targetUserId = rawUserId && isValidId(rawUserId) ? String(rawUserId) : null;
 
-      const result = rosterValidationService.modifyAssignment({
+      const result = await rosterValidationService.modifyAssignment({
         rosterId: id,
         versionId: targetVersionId,
-        assignmentId,
+        assignmentId: assignmentId && isValidId(assignmentId) ? String(assignmentId) : null,
         action,
         userId: targetUserId,
-        brandId: brandId ? parseInt(brandId, 10) : null,
-        processId: processId ? parseInt(processId, 10) : null,
+        brandId: brandId && isValidId(brandId) ? String(brandId) : null,
+        processId: processId && isValidId(processId) ? String(processId) : null,
         date,
         modifiedBy: req.user.id,
         reason
@@ -971,7 +1004,8 @@ export const rosterController = {
       return res.json(result);
     } catch (error) {
       console.error('[rosterController.modifyAssignment Error]', error);
-      return res.status(400).json({ success: false, message: error.message });
+      const status = error.statusCode || (error.code === 11000 ? 409 : 400);
+      return res.status(status).json({ success: false, message: error.message });
     }
   },
 
@@ -980,17 +1014,20 @@ export const rosterController = {
    */
   regenerateRoster: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      const { changeNotes = 'Regenerated by Admin' } = req.body;
+      const { id } = req.params;
+      if (!isValidId(id)) {
+        return res.status(400).json({ success: false, message: 'Invalid roster ID.' });
+      }
 
-      const roster = query.get('SELECT * FROM rosters WHERE id = ?', [id]);
+      const { changeNotes = 'Regenerated by Admin' } = req.body;
+      const roster = await Roster.findById(id).lean();
       if (!roster) return res.status(404).json({ success: false, message: 'Roster not found.' });
 
       const result = await rosterGenerationService.generateMonthlyRoster({
         month: roster.month,
         year: roster.year,
         scope: roster.scope,
-        scopeId: roster.scope_id,
+        scopeId: roster.scopeId || null,
         generatedBy: req.user.id,
         targetRosterId: id,
         changeNotes
@@ -1003,32 +1040,27 @@ export const rosterController = {
       });
     } catch (error) {
       console.error('[rosterController.regenerateRoster Error]', error);
-      return res.status(400).json({ success: false, message: error.message });
+      const status = error.statusCode || (error.code === 11000 ? 409 : 400);
+      return res.status(status).json({ success: false, message: error.message });
     }
   },
 
   /**
    * Get version history
    */
-  getVersions: (req, res) => {
+  getVersions: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      const versions = query.all(`
-        SELECT 
-          rv.*,
-          u.name as created_by_name
-        FROM roster_versions rv
-        JOIN users u ON u.id = rv.created_by
-        WHERE rv.roster_id = ?
-        ORDER BY rv.version_number DESC
-      `, [id]).map(v => {
-        let summary = null;
-        try {
-          if (v.summary_json) summary = JSON.parse(v.summary_json);
-        } catch (e) {}
-        return { ...v, summary };
-      });
+      const { id } = req.params;
+      if (!isValidId(id)) {
+        return res.status(400).json({ success: false, message: 'Invalid roster ID.' });
+      }
 
+      const versionDocs = await RosterVersion.find({ rosterId: id })
+        .populate('createdBy', 'name')
+        .sort({ versionNumber: -1 })
+        .lean();
+
+      const versions = versionDocs.map(serializeVersion);
       return res.json({ success: true, count: versions.length, versions });
     } catch (error) {
       console.error('[rosterController.getVersions Error]', error);
@@ -1039,36 +1071,64 @@ export const rosterController = {
   /**
    * Compare two versions
    */
-  compareVersions: (req, res) => {
+  compareVersions: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
+      const { id } = req.params;
       const { v1, v2 } = req.query;
 
+      if (!isValidId(id)) {
+        return res.status(400).json({ success: false, message: 'Invalid roster ID.' });
+      }
       if (!v1 || !v2) {
-        return res.status(400).json({ success: false, message: 'v1 and v2 version numbers or IDs are required.' });
+        return res.status(400).json({
+          success: false,
+          message: 'v1 and v2 version numbers or IDs are required.'
+        });
       }
 
-      const ver1 = query.get('SELECT * FROM roster_versions WHERE roster_id = ? AND (version_number = ? OR id = ?)', [id, v1, v1]);
-      const ver2 = query.get('SELECT * FROM roster_versions WHERE roster_id = ? AND (version_number = ? OR id = ?)', [id, v2, v2]);
+      const buildVersionQuery = (v) =>
+        isValidId(v)
+          ? { rosterId: id, _id: v }
+          : { rosterId: id, versionNumber: parseInt(v, 10) };
+
+      const [ver1, ver2] = await Promise.all([
+        RosterVersion.findOne(buildVersionQuery(v1)).lean(),
+        RosterVersion.findOne(buildVersionQuery(v2)).lean()
+      ]);
 
       if (!ver1 || !ver2) {
         return res.status(404).json({ success: false, message: 'One or both versions not found.' });
       }
 
-      const assign1 = query.all('SELECT * FROM roster_assignments WHERE roster_version_id = ? AND status != \'CANCELLED\'', [ver1.id]);
-      const assign2 = query.all('SELECT * FROM roster_assignments WHERE roster_version_id = ? AND status != \'CANCELLED\'', [ver2.id]);
+      const [assign1, assign2] = await Promise.all([
+        RosterAssignment.find({ rosterVersionId: ver1._id, status: { $ne: 'CANCELLED' } }).lean(),
+        RosterAssignment.find({ rosterVersionId: ver2._id, status: { $ne: 'CANCELLED' } }).lean()
+      ]);
 
-      const key1 = new Set(assign1.map(a => `${a.user_id}_${a.brand_id}_${a.process_id}_${a.date}`));
-      const key2 = new Set(assign2.map(a => `${a.user_id}_${a.brand_id}_${a.process_id}_${a.date}`));
+      const keyOf = (a) =>
+        `${a.userId.toString()}_${a.brandId.toString()}_${a.processId.toString()}_${a.date}`;
+      const key1 = new Set(assign1.map(keyOf));
+      const key2 = new Set(assign2.map(keyOf));
 
-      const added = assign2.filter(a => !key1.has(`${a.user_id}_${a.brand_id}_${a.process_id}_${a.date}`));
-      const removed = assign1.filter(a => !key2.has(`${a.user_id}_${a.brand_id}_${a.process_id}_${a.date}`));
+      const formatAssign = (a) => ({
+        id: a._id.toString(),
+        user_id: a.userId.toString(),
+        brand_id: a.brandId.toString(),
+        process_id: a.processId.toString(),
+        date: a.date,
+        shift_type: a.shiftType,
+        source: a.source,
+        status: a.status
+      });
+
+      const added = assign2.filter((a) => !key1.has(keyOf(a))).map(formatAssign);
+      const removed = assign1.filter((a) => !key2.has(keyOf(a))).map(formatAssign);
 
       return res.json({
         success: true,
         rosterId: id,
-        v1: ver1.version_number,
-        v2: ver2.version_number,
+        v1: ver1.versionNumber,
+        v2: ver2.versionNumber,
         differencesCount: added.length + removed.length,
         addedInV2: added,
         removedInV2: removed
@@ -1079,4 +1139,3 @@ export const rosterController = {
     }
   }
 };
-

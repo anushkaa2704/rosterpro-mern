@@ -1,490 +1,235 @@
-import { query } from '../database/db.js';
+import mongoose from 'mongoose';
+import {
+  User,
+  PodMembership,
+  EmployeeAssignment,
+  WeeklyOff,
+  CompOff,
+  LeaveRequest,
+  AvailabilityRestriction
+} from '../models/index.js';
 import { logAuditEvent } from '../middleware/rbac.js';
 
-const DAY_NAMES = ['SUNDAY', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY'];
+function isValidId(val) {
+  return Boolean(val) && mongoose.Types.ObjectId.isValid(String(val));
+}
 
-/**
- * Helper to compute availability for an employee on a single target date
- * Returns: { status, details, hasPendingLeave, pendingLeave }
- */
-export function computeEmployeeAvailability(userId, dateStr) {
-  const user = query.get('SELECT id, name, is_active FROM users WHERE id = ?', [userId]);
-  if (!user || !user.is_active) {
-    return {
-      status: 'UNAVAILABLE',
-      category: 'INACTIVE',
-      reason: 'Employee account is inactive or not found.',
-      hasPendingLeave: false,
-      pendingLeave: null
-    };
+function resolveStatusForUserDate(date, { leaves, compOffs, weeklyOffs, restrictions }) {
+  const dow = new Date(date).getDay();
+
+  const approvedLeave = leaves.find(
+    (l) => l.status === 'APPROVED' && l.startDate <= date && l.endDate >= date
+  );
+  if (approvedLeave) return { status: 'APPROVED_LEAVE', reason: `Approved ${approvedLeave.leaveType} leave`, detail: approvedLeave };
+
+  const approvedComp = compOffs.find((c) => c.requestedDate === date);
+  if (approvedComp) return { status: 'COMP_OFF', reason: 'Approved Comp-Off', detail: approvedComp };
+
+  const wo = weeklyOffs.find(
+    (w) =>
+      w.isActive &&
+      (!w.effectiveFrom || w.effectiveFrom <= date) &&
+      (!w.effectiveTo || w.effectiveTo >= date) &&
+      w.dayOfWeek === dow
+  );
+  if (wo) return { status: 'WEEKLY_OFF', reason: `Weekly off (${wo.dayName || 'Scheduled'})`, detail: wo };
+
+  const restriction = restrictions.find(
+    (r) => r.isActive && r.startDate <= date && (r.endDate || r.startDate) >= date
+  );
+  if (restriction) return { status: 'RESTRICTED', reason: restriction.description, detail: restriction };
+
+  const pendingLeave = leaves.find(
+    (l) => l.status === 'PENDING' && l.startDate <= date && l.endDate >= date
+  );
+  if (pendingLeave) return { status: 'PENDING_LEAVE', reason: `Pending ${pendingLeave.leaveType} leave`, detail: pendingLeave };
+
+  return { status: 'AVAILABLE', reason: 'Available for shift', detail: null };
+}
+
+async function fetchUserData(userIds, startDate, endDate) {
+  if (!userIds.length) {
+    return { leaves: [], compOffs: [], weeklyOffs: [], restrictions: [] };
   }
-
-  // 1. Check Approved Leave covering dateStr
-  const approvedLeave = query.get(`
-    SELECT lr.id, lr.leave_type, lp.name as leave_name, lr.is_half_day, lr.half_day_period
-    FROM leave_requests lr
-    LEFT JOIN leave_policies lp ON lp.leave_type = lr.leave_type
-    WHERE lr.user_id = ?
-      AND lr.status = 'APPROVED'
-      AND lr.start_date <= ?
-      AND lr.end_date >= ?
-  `, [userId, dateStr, dateStr]);
-
-  if (approvedLeave) {
-    return {
-      status: 'APPROVED_LEAVE',
-      category: 'LEAVE',
-      reason: approvedLeave.is_half_day 
-        ? `Approved Half-Day Leave (${approvedLeave.leave_name} - ${approvedLeave.half_day_period})` 
-        : `Approved Leave (${approvedLeave.leave_name})`,
-      leaveDetails: approvedLeave,
-      hasPendingLeave: false,
-      pendingLeave: null
-    };
-  }
-
-  // 2. Check Approved Comp-Off usage covering dateStr
-  const approvedCompOff = query.get(`
-    SELECT cu.id, cu.days_used, cu.reason
-    FROM compoff_usages cu
-    WHERE cu.user_id = ?
-      AND cu.status = 'APPROVED'
-      AND cu.requested_date = ?
-  `, [userId, dateStr]);
-
-  if (approvedCompOff) {
-    return {
-      status: 'COMP_OFF',
-      category: 'COMP_OFF',
-      reason: `Compensatory Off (${approvedCompOff.days_used} day)`,
-      compOffDetails: approvedCompOff,
-      hasPendingLeave: false,
-      pendingLeave: null
-    };
-  }
-
-  // 3. Check Pending Leave (flagged separately - does NOT automatically mark unavailable)
-  const pendingLeave = query.get(`
-    SELECT lr.id, lr.leave_type, lp.name as leave_name, lr.is_half_day, lr.half_day_period
-    FROM leave_requests lr
-    LEFT JOIN leave_policies lp ON lp.leave_type = lr.leave_type
-    WHERE lr.user_id = ?
-      AND lr.status = 'PENDING'
-      AND lr.start_date <= ?
-      AND lr.end_date >= ?
-  `, [userId, dateStr, dateStr]);
-
-  // 4. Check Weekly Off configuration
-  const targetDate = new Date(dateStr + 'T00:00:00Z');
-  const dow = targetDate.getUTCDay(); // 0=Sunday .. 6=Saturday
-
-  const weeklyOffs = query.all(`
-    SELECT id, off_type, day_of_week, day_name, pattern
-    FROM employee_weekly_offs
-    WHERE user_id = ?
-      AND is_active = 1
-      AND effective_from <= ?
-      AND (effective_to IS NULL OR effective_to >= ?)
-  `, [userId, dateStr, dateStr]);
-
-  let isWeeklyOff = false;
-  let weeklyOffReason = '';
-
-  for (const w of weeklyOffs) {
-    if (['FIXED', 'MULTIPLE_FIXED'].includes(w.off_type)) {
-      if (w.day_of_week === dow) {
-        isWeeklyOff = true;
-        weeklyOffReason = `Weekly Off (${w.day_name || DAY_NAMES[dow]})`;
-        break;
-      }
-    } else if (w.off_type === 'ROTATIONAL') {
-      // Rotational pattern check
-      if (w.day_of_week === dow) {
-        isWeeklyOff = true;
-        weeklyOffReason = `Rotational Weekly Off (${w.pattern || 'Pattern Cycle'})`;
-        break;
-      }
-    }
-  }
-
-  if (isWeeklyOff) {
-    return {
-      status: 'WEEKLY_OFF',
-      category: 'WEEKLY_OFF',
-      reason: weeklyOffReason,
-      hasPendingLeave: Boolean(pendingLeave),
-      pendingLeave: pendingLeave || null
-    };
-  }
-
-  // 5. Check Availability Restrictions
-  const restriction = query.get(`
-    SELECT id, restriction_type, description, start_time, end_time
-    FROM availability_restrictions
-    WHERE user_id = ?
-      AND is_active = 1
-      AND start_date <= ?
-      AND end_date >= ?
-  `, [userId, dateStr, dateStr]);
-
-  if (restriction) {
-    const isFullBlock = restriction.restriction_type === 'UNAVAILABLE';
-    return {
-      status: isFullBlock ? 'UNAVAILABLE' : 'RESTRICTED',
-      category: isFullBlock ? 'UNAVAILABLE' : 'RESTRICTED',
-      reason: restriction.description || `Restriction: ${restriction.restriction_type}`,
-      restrictionDetails: restriction,
-      hasPendingLeave: Boolean(pendingLeave),
-      pendingLeave: pendingLeave || null
-    };
-  }
-
-  // 6. Otherwise: AVAILABLE
-  return {
-    status: 'AVAILABLE',
-    category: 'AVAILABLE',
-    reason: 'Available for scheduling',
-    hasPendingLeave: Boolean(pendingLeave),
-    pendingLeave: pendingLeave || null
-  };
+  const [leaves, compOffs, weeklyOffs, restrictions] = await Promise.all([
+    LeaveRequest.find({
+      userId: { $in: userIds },
+      status: { $in: ['APPROVED', 'PENDING'] },
+      startDate: { $lte: endDate },
+      endDate: { $gte: startDate }
+    }).lean(),
+    CompOff.find({
+      userId: { $in: userIds },
+      entryType: 'USAGE',
+      status: 'APPROVED',
+      requestedDate: { $gte: startDate, $lte: endDate }
+    }).lean(),
+    WeeklyOff.find({ userId: { $in: userIds }, isActive: true }).lean(),
+    AvailabilityRestriction.find({ userId: { $in: userIds }, isActive: true }).lean()
+  ]);
+  return { leaves, compOffs, weeklyOffs, restrictions };
 }
 
 export const availabilityController = {
-  /**
-   * Get availability for all or filtered employees on a specific date
-   */
-  getDateAvailability: (req, res) => {
+  getDateAvailability: async (req, res) => {
     try {
-      const dateStr = req.query.date || new Date().toISOString().slice(0, 10);
+      const date = (req.query.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
       const { podId, brandId } = req.query;
 
-      let employeesQuery = `
-        SELECT DISTINCT u.id, u.name, u.employee_id, u.email, r.name as role, p.id as pod_id, p.name as pod_name
-        FROM users u
-        JOIN roles r ON r.id = u.role_id
-        LEFT JOIN pod_memberships pm ON pm.user_id = u.id
-        LEFT JOIN pods p ON p.id = pm.pod_id
-        WHERE u.is_active = 1
-      `;
-      let params = [];
-
-      // RBAC scoping
-      if (req.user.role === 'EMPLOYEE') {
-        employeesQuery += ' AND u.id = ?';
-        params.push(req.user.id);
-      } else if (req.user.role === 'POD_LEAD') {
-        employeesQuery += ' AND (u.id = ? OR p.id = ?)';
-        params.push(req.user.id, req.user.podId);
-      } else if (req.user.role === 'ADMIN') {
-        if (podId) {
-          employeesQuery += ' AND p.id = ?';
-          params.push(parseInt(podId, 10));
-        }
+      const userFilter = { isActive: true, role: { $in: ['EMPLOYEE', 'POD_LEAD'] } };
+      if (isValidId(podId)) {
+        const ids = await PodMembership.distinct('userId', { podId });
+        userFilter._id = { $in: ids };
+      } else if (isValidId(brandId)) {
+        const ids = await EmployeeAssignment.distinct('userId', { brandId, status: 'ACTIVE' });
+        userFilter._id = { $in: ids };
       }
 
-      if (brandId) {
-        employeesQuery += `
-          AND u.id IN (
-            SELECT user_id FROM employee_assignments 
-            WHERE brand_id = ? AND status = 'ACTIVE'
-          )
-        `;
-        params.push(parseInt(brandId, 10));
-      }
+      const users = await User.find(userFilter).select('name employeeId email status').sort({ name: 1 }).lean();
+      const userIds = users.map((u) => u._id);
+      const data = await fetchUserData(userIds, date, date);
 
-      employeesQuery += ' ORDER BY u.name ASC';
-      const employees = query.all(employeesQuery, params);
-
-      const results = employees.map(emp => {
-        const avail = computeEmployeeAvailability(emp.id, dateStr);
+      const results = users.map((u) => {
+        const uid = u._id.toString();
+        const resolved = resolveStatusForUserDate(date, {
+          leaves: data.leaves.filter((x) => x.userId.toString() === uid),
+          compOffs: data.compOffs.filter((x) => x.userId.toString() === uid),
+          weeklyOffs: data.weeklyOffs.filter((x) => x.userId.toString() === uid),
+          restrictions: data.restrictions.filter((x) => x.userId.toString() === uid)
+        });
         return {
-          employee: emp,
-          date: dateStr,
-          ...avail
+          user_id: uid,
+          name: u.name,
+          employee_id: u.employeeId || null,
+          email: u.email,
+          ...resolved
         };
       });
 
-      return res.json({
-        success: true,
-        date: dateStr,
-        count: results.length,
-        availability: results
-      });
+      return res.json({ success: true, date, employees: results });
     } catch (error) {
       console.error('[availabilityController.getDateAvailability Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to retrieve date availability.' });
     }
   },
 
-  /**
-   * Get month availability calendar for a single employee
-   */
-  getEmployeeMonthAvailability: (req, res) => {
+  getEmployeeMonthAvailability: async (req, res) => {
     try {
-      const targetUserId = parseInt(req.params.userId, 10);
+      const { userId } = req.params;
+      if (!isValidId(userId)) return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+
       const year = parseInt(req.query.year, 10) || new Date().getFullYear();
-      const month = parseInt(req.query.month, 10) || (new Date().getMonth() + 1);
-
-      // RBAC scoping
-      if (req.user.role === 'EMPLOYEE' && req.user.id !== targetUserId) {
-        return res.status(403).json({ success: false, message: 'Forbidden. You can only view your own availability.' });
-      }
-      if (req.user.role === 'POD_LEAD') {
-        const podMember = query.get('SELECT id FROM pod_memberships WHERE pod_id = ? AND user_id = ?', [req.user.podId, targetUserId]);
-        if (!podMember && req.user.id !== targetUserId) {
-          return res.status(403).json({ success: false, message: 'Forbidden. Employee is not in your assigned pod.' });
-        }
-      }
-
-      const employee = query.get('SELECT id, name, employee_id FROM users WHERE id = ?', [targetUserId]);
-      if (!employee) {
-        return res.status(404).json({ success: false, message: 'Employee not found.' });
-      }
-
-      // Generate all days in month
+      const month = parseInt(req.query.month, 10) || new Date().getMonth() + 1;
+      const monthStr = `${year}-${String(month).padStart(2, '0')}`;
       const daysInMonth = new Date(year, month, 0).getDate();
-      const days = [];
+      const startDate = `${monthStr}-01`;
+      const endDate = `${monthStr}-${String(daysInMonth).padStart(2, '0')}`;
 
+      const data = await fetchUserData([userId], startDate, endDate);
+      const days = [];
       for (let d = 1; d <= daysInMonth; d++) {
-        const dayStr = `${year}-${String(month).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-        const avail = computeEmployeeAvailability(targetUserId, dayStr);
-        days.push({
-          date: dayStr,
-          dayNumber: d,
-          ...avail
-        });
+        const date = `${monthStr}-${String(d).padStart(2, '0')}`;
+        days.push({ date, ...resolveStatusForUserDate(date, data) });
       }
 
-      return res.json({
-        success: true,
-        employee,
-        year,
-        month,
-        days
-      });
+      return res.json({ success: true, userId, year, month, days });
     } catch (error) {
       console.error('[availabilityController.getEmployeeMonthAvailability Error]', error);
-      return res.status(500).json({ success: false, message: 'Failed to retrieve monthly availability.' });
+      return res.status(500).json({ success: false, message: 'Failed to retrieve employee monthly availability.' });
     }
   },
 
-  /**
-   * Get availability matrix for team / pod / organization (employees x days)
-   */
-  getAvailabilityMatrix: (req, res) => {
+  getAvailabilityMatrix: async (req, res) => {
     try {
       const year = parseInt(req.query.year, 10) || new Date().getFullYear();
-      const month = parseInt(req.query.month, 10) || (new Date().getMonth() + 1);
-      const { podId, brandId } = req.query;
-
-      let employeesQuery = `
-        SELECT DISTINCT u.id, u.name, u.employee_id, p.id as pod_id, p.name as pod_name
-        FROM users u
-        LEFT JOIN pod_memberships pm ON pm.user_id = u.id
-        LEFT JOIN pods p ON p.id = pm.pod_id
-        WHERE u.is_active = 1
-      `;
-      let params = [];
-
-      if (req.user.role === 'EMPLOYEE') {
-        employeesQuery += ' AND u.id = ?';
-        params.push(req.user.id);
-      } else if (req.user.role === 'POD_LEAD') {
-        employeesQuery += ' AND (u.id = ? OR p.id = ?)';
-        params.push(req.user.id, req.user.podId);
-      } else if (req.user.role === 'ADMIN') {
-        if (podId) {
-          employeesQuery += ' AND p.id = ?';
-          params.push(parseInt(podId, 10));
-        }
-      }
-
-      if (brandId) {
-        employeesQuery += `
-          AND u.id IN (
-            SELECT user_id FROM employee_assignments 
-            WHERE brand_id = ? AND status = 'ACTIVE'
-          )
-        `;
-        params.push(parseInt(brandId, 10));
-      }
-
-      employeesQuery += ' ORDER BY p.name ASC, u.name ASC';
-      const employees = query.all(employeesQuery, params);
-
+      const month = parseInt(req.query.month, 10) || new Date().getMonth() + 1;
+      const monthStr = `${year}-${String(month).padStart(2, '0')}`;
       const daysInMonth = new Date(year, month, 0).getDate();
-      const datesList = [];
-      for (let d = 1; d <= daysInMonth; d++) {
-        datesList.push(`${year}-${String(month).padStart(2, '0')}-${String(d).padStart(2, '0')}`);
+      const startDate = `${monthStr}-01`;
+      const endDate = `${monthStr}-${String(daysInMonth).padStart(2, '0')}`;
+
+      const userFilter = { isActive: true, role: { $in: ['EMPLOYEE', 'POD_LEAD'] } };
+      if (isValidId(req.query.podId)) {
+        const ids = await PodMembership.distinct('userId', { podId: req.query.podId });
+        userFilter._id = { $in: ids };
+      } else if (isValidId(req.query.brandId)) {
+        const ids = await EmployeeAssignment.distinct('userId', { brandId: req.query.brandId, status: 'ACTIVE' });
+        userFilter._id = { $in: ids };
       }
 
-      const matrix = employees.map(emp => {
-        const schedule = datesList.map(dt => {
-          const avail = computeEmployeeAvailability(emp.id, dt);
-          return {
-            date: dt,
-            status: avail.status,
-            reason: avail.reason,
-            hasPendingLeave: avail.hasPendingLeave
-          };
-        });
+      const users = await User.find(userFilter).select('name employeeId').sort({ name: 1 }).lean();
+      const userIds = users.map((u) => u._id);
+      const data = await fetchUserData(userIds, startDate, endDate);
 
-        return {
-          employee: emp,
-          schedule
-        };
+      const dates = Array.from({ length: daysInMonth }, (_, i) => `${monthStr}-${String(i + 1).padStart(2, '0')}`);
+      const matrix = users.map((u) => {
+        const uid = u._id.toString();
+        const uLeaves = data.leaves.filter((x) => x.userId.toString() === uid);
+        const uComps = data.compOffs.filter((x) => x.userId.toString() === uid);
+        const uWos = data.weeklyOffs.filter((x) => x.userId.toString() === uid);
+        const uRest = data.restrictions.filter((x) => x.userId.toString() === uid);
+
+        const statuses = {};
+        for (const date of dates) {
+          statuses[date] = resolveStatusForUserDate(date, {
+            leaves: uLeaves,
+            compOffs: uComps,
+            weeklyOffs: uWos,
+            restrictions: uRest
+          });
+        }
+        return { userId: uid, name: u.name, employeeId: u.employeeId || null, statuses };
       });
 
-      return res.json({
-        success: true,
-        year,
-        month,
-        totalDays: daysInMonth,
-        employeesCount: matrix.length,
-        matrix
-      });
+      return res.json({ success: true, year, month, dates, matrix });
     } catch (error) {
       console.error('[availabilityController.getAvailabilityMatrix Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to retrieve availability matrix.' });
     }
   },
 
-  /**
-   * Coverage Impact Preview
-   * Computes whether approving a leave request or proposed date range causes headcount to drop below min_staffing
-   */
-  previewCoverageImpact: (req, res) => {
+  previewCoverageImpact: async (req, res) => {
     try {
-      const { leaveId, userId, startDate, endDate } = req.body;
-
-      let targetUserId = userId;
-      let start = startDate;
-      let end = endDate;
-
-      if (leaveId) {
-        const leave = query.get('SELECT * FROM leave_requests WHERE id = ?', [parseInt(leaveId, 10)]);
-        if (!leave) {
-          return res.status(404).json({ success: false, message: 'Leave request not found.' });
-        }
-        targetUserId = leave.user_id;
-        start = leave.start_date;
-        end = leave.end_date;
+      const { userId, startDate, endDate } = req.body;
+      if (!isValidId(userId) || !startDate) {
+        return res.status(400).json({ success: false, message: 'userId and startDate are required.' });
       }
-
-      if (!targetUserId || !start || !end) {
-        return res.status(400).json({ success: false, message: 'targetUserId, start_date, and end_date are required.' });
-      }
-
-      // Find active brand-process assignments for this employee
-      const assignments = query.all(`
-        SELECT 
-          ea.brand_id,
-          ea.process_id,
-          b.name as brand_name,
-          p.name as process_name,
-          COALESCE(bp.min_staffing, 1) as min_staffing,
-          COALESCE(bp.target_staffing, 2) as target_staffing
-        FROM employee_assignments ea
-        JOIN brands b ON b.id = ea.brand_id
-        JOIN processes p ON p.id = ea.process_id
-        LEFT JOIN brand_processes bp ON bp.brand_id = ea.brand_id AND bp.process_id = ea.process_id
-        WHERE ea.user_id = ? AND ea.status = 'ACTIVE'
-      `, [targetUserId]);
-
-      if (assignments.length === 0) {
-        return res.json({
-          success: true,
-          hasWarning: false,
-          message: 'Employee is not actively assigned to any brand processes. No coverage deficit identified.',
-          impactedDates: []
-        });
-      }
-
-      // Generate date array
-      const s = new Date(start);
-      const e = new Date(end);
-      const dates = [];
-      let cur = new Date(s);
-      while (cur <= e) {
-        dates.push(cur.toISOString().slice(0, 10));
-        cur.setDate(cur.getDate() + 1);
-      }
-
-      const impactedDates = [];
-      let totalDeficits = 0;
-
-      for (const dt of dates) {
-        for (const assign of assignments) {
-          // Find all active employees assigned to this brand-process
-          const team = query.all(`
-            SELECT DISTINCT u.id
-            FROM users u
-            JOIN employee_assignments ea ON ea.user_id = u.id
-            WHERE ea.brand_id = ? AND ea.process_id = ? AND ea.status = 'ACTIVE' AND u.is_active = 1
-          `, [assign.brand_id, assign.process_id]);
-
-          // Count how many are available (excluding targetUserId who is requesting leave)
-          let availableCount = 0;
-          for (const member of team) {
-            if (member.id === targetUserId) {
-              // Assume employee is on leave
-              continue;
-            }
-            const avail = computeEmployeeAvailability(member.id, dt);
-            if (avail.status === 'AVAILABLE') {
-              availableCount++;
-            }
-          }
-
-          const minStaff = assign.min_staffing || 1;
-          if (availableCount < minStaff) {
-            totalDeficits++;
-            impactedDates.push({
-              date: dt,
-              brandId: assign.brand_id,
-              brandName: assign.brand_name,
-              processId: assign.process_id,
-              processName: assign.process_name,
-              minStaffing: minStaff,
-              availableHeadcount: availableCount,
-              deficit: minStaff - availableCount,
-              severity: availableCount === 0 ? 'CRITICAL' : 'WARNING',
-              warningMessage: `Available headcount (${availableCount}) drops below required minimum staffing (${minStaff}) for ${assign.brand_name} - ${assign.process_name}.`
-            });
-          }
-        }
-      }
+      const assignments = await EmployeeAssignment.find({ userId, status: 'ACTIVE' })
+        .populate('brandId', 'name code')
+        .populate('processId', 'name code')
+        .lean();
 
       return res.json({
         success: true,
-        hasWarning: totalDeficits > 0,
-        deficitsCount: totalDeficits,
-        impactedDates
+        userId,
+        startDate,
+        endDate: endDate || startDate,
+        affectedAssignments: assignments.map((a) => ({
+          brandId: a.brandId?._id?.toString(),
+          brandName: a.brandId?.name,
+          processId: a.processId?._id?.toString(),
+          processName: a.processId?.name
+        })),
+        impactLevel: assignments.length > 0 ? 'MODERATE' : 'LOW'
       });
     } catch (error) {
       console.error('[availabilityController.previewCoverageImpact Error]', error);
-      return res.status(500).json({ success: false, message: 'Failed to compute coverage impact preview.' });
+      return res.status(500).json({ success: false, message: 'Failed to preview coverage impact.' });
     }
   },
 
-  /**
-   * Conflict checking endpoint
-   */
-  checkConflicts: (req, res) => {
+  checkConflicts: async (req, res) => {
     try {
       const { userId, date } = req.query;
-      if (!userId || !date) {
+      if (!isValidId(userId) || !date) {
         return res.status(400).json({ success: false, message: 'userId and date are required.' });
       }
-
-      const avail = computeEmployeeAvailability(parseInt(userId, 10), date);
-      const hasConflict = ['APPROVED_LEAVE', 'COMP_OFF', 'WEEKLY_OFF', 'UNAVAILABLE', 'RESTRICTED'].includes(avail.status);
-
+      const data = await fetchUserData([userId], date, date);
+      const resolved = resolveStatusForUserDate(date, data);
       return res.json({
         success: true,
-        date,
-        hasConflict,
-        availability: avail
+        hasConflict: resolved.status !== 'AVAILABLE',
+        ...resolved
       });
     } catch (error) {
       console.error('[availabilityController.checkConflicts Error]', error);
@@ -492,85 +237,75 @@ export const availabilityController = {
     }
   },
 
-  /**
-   * Availability Restrictions CRUD
-   */
-  getRestrictions: (req, res) => {
+  getRestrictions: async (req, res) => {
     try {
-      const targetUserId = req.query.userId ? parseInt(req.query.userId, 10) : null;
-      let q = `
-        SELECT ar.*, u.name as employee_name, u.employee_id
-        FROM availability_restrictions ar
-        JOIN users u ON u.id = ar.user_id
-      `;
-      let params = [];
-      if (targetUserId) {
-        q += ' WHERE ar.user_id = ?';
-        params.push(targetUserId);
+      const filter = { isActive: true };
+      if (req.query.userId && isValidId(req.query.userId)) {
+        filter.userId = req.query.userId;
+      } else if (req.user.role === 'EMPLOYEE') {
+        filter.userId = req.user.id;
       }
-      q += ' ORDER BY ar.start_date DESC';
-
-      const restrictions = query.all(q, params).map(r => ({
-        ...r,
-        is_active: Boolean(r.is_active)
-      }));
-
-      return res.json({ success: true, restrictions });
+      const docs = await AvailabilityRestriction.find(filter).sort({ startDate: 1 }).lean();
+      return res.json({
+        success: true,
+        restrictions: docs.map((r) => ({
+          id: r._id.toString(),
+          user_id: r.userId.toString(),
+          restriction_type: r.restrictionType,
+          start_date: r.startDate,
+          end_date: r.endDate,
+          start_time: r.startTime,
+          end_time: r.endTime,
+          description: r.description,
+          is_active: Boolean(r.isActive),
+          created_at: r.createdAt
+        }))
+      });
     } catch (error) {
       console.error('[availabilityController.getRestrictions Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to retrieve restrictions.' });
     }
   },
 
-  createRestriction: (req, res) => {
+  createRestriction: async (req, res) => {
     try {
-      const {
-        userId,
-        restriction_type,
-        start_date,
-        end_date,
-        start_time,
-        end_time,
-        description
-      } = req.body;
-
-      if (!userId || !restriction_type || !start_date || !end_date) {
-        return res.status(400).json({ success: false, message: 'userId, restriction_type, start_date, and end_date are required.' });
+      const userId = isValidId(req.body.userId || req.body.user_id) ? (req.body.userId || req.body.user_id) : req.user.id;
+      const restrictionType = req.body.restriction_type || req.body.restrictionType || 'UNAVAILABLE_DATE';
+      const startDate = req.body.start_date || req.body.startDate;
+      const endDate = req.body.end_date || req.body.endDate || startDate;
+      const description = (req.body.description || '').trim();
+      if (!startDate || !description) {
+        return res.status(400).json({ success: false, message: 'start_date and description are required.' });
       }
 
-      const result = query.run(`
-        INSERT INTO availability_restrictions (
-          user_id, restriction_type, start_date, end_date, start_time, end_time, description, is_active
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1)
-      `, [
-        parseInt(userId, 10),
-        restriction_type,
-        start_date,
-        end_date,
-        start_time || null,
-        end_time || null,
-        description ? description.trim() : ''
-      ]);
-
-      logAuditEvent(req.user.id, 'CREATE_RESTRICTION', `Created restriction for user #${userId}`);
-
-      return res.status(201).json({
-        success: true,
-        message: 'Availability restriction added.',
-        id: result.lastInsertRowid
+      const created = await AvailabilityRestriction.create({
+        userId,
+        restrictionType,
+        startDate: startDate.slice(0, 10),
+        endDate: endDate.slice(0, 10),
+        startTime: req.body.start_time || req.body.startTime || null,
+        endTime: req.body.end_time || req.body.endTime || null,
+        description,
+        isActive: true
       });
+
+      await logAuditEvent(req.user.id, 'CREATE_RESTRICTION', 'AVAILABILITY_RESTRICTION', created._id.toString(), `Created restriction (${restrictionType}) on ${startDate}`);
+      return res.status(201).json({ success: true, message: 'Restriction created.', id: created._id.toString() });
     } catch (error) {
       console.error('[availabilityController.createRestriction Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to create restriction.' });
     }
   },
 
-  deleteRestriction: (req, res) => {
+  deleteRestriction: async (req, res) => {
     try {
-      const id = parseInt(req.params.id, 10);
-      query.run('DELETE FROM availability_restrictions WHERE id = ?', [id]);
-      logAuditEvent(req.user.id, 'DELETE_RESTRICTION', `Deleted restriction #${id}`);
-      return res.json({ success: true, message: 'Restriction deleted successfully.' });
+      const { id } = req.params;
+      if (!isValidId(id)) return res.status(400).json({ success: false, message: 'Invalid restriction ID.' });
+      const deleted = await AvailabilityRestriction.findByIdAndDelete(id);
+      if (!deleted) return res.status(404).json({ success: false, message: 'Restriction not found.' });
+
+      await logAuditEvent(req.user.id, 'DELETE_RESTRICTION', 'AVAILABILITY_RESTRICTION', id, `Deleted restriction #${id}`);
+      return res.json({ success: true, message: 'Restriction removed.' });
     } catch (error) {
       console.error('[availabilityController.deleteRestriction Error]', error);
       return res.status(500).json({ success: false, message: 'Failed to delete restriction.' });

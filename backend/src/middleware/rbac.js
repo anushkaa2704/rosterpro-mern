@@ -1,9 +1,9 @@
-import { query } from '../database/db.js';
+import mongoose from 'mongoose';
+import { isMongoConnected } from '../config/mongodb.js';
+import { AuditLog, PodMembership } from '../models/index.js';
 
 /**
  * Role-Based Authorization Middleware
- * Verifies that the authenticated user possesses one of the allowed roles
- * @param {string[]} allowedRoles - Array of allowed role names (e.g. ['ADMIN', 'POD_LEAD'])
  */
 export function authorizeRole(allowedRoles = []) {
   return (req, res, next) => {
@@ -27,20 +27,18 @@ export function authorizeRole(allowedRoles = []) {
 
 /**
  * Pod-Level Scoping Authorization Middleware
- * Prevents Pod Leads from accessing or modifying another pod's private data
  */
 export function authorizePodAccess(req, res, next) {
   if (!req.user) {
     return res.status(401).json({ success: false, message: 'Authentication required.' });
   }
 
-  // Admins have organization-wide access to all pods
   if (req.user.role === 'ADMIN') {
     return next();
   }
 
-  // Determine target pod ID from params, query, or body
-  const targetPodId = parseInt(req.params.podId || req.query.podId || req.body.podId, 10);
+  const rawPodId = req.params.podId || req.query.podId || req.body.podId;
+  const targetPodId = rawPodId !== undefined && rawPodId !== null && rawPodId !== '' ? String(rawPodId) : null;
 
   if (!targetPodId) {
     return res.status(400).json({
@@ -49,9 +47,9 @@ export function authorizePodAccess(req, res, next) {
     });
   }
 
-  // For Pod Leads, server verifies their actual assigned pod
   if (req.user.role === 'POD_LEAD') {
-    if (req.user.podId !== targetPodId) {
+    const userPodId = req.user.podId !== undefined && req.user.podId !== null ? String(req.user.podId) : null;
+    if (userPodId !== targetPodId) {
       return res.status(403).json({
         success: false,
         message: `Forbidden. You are assigned to Pod #${req.user.podId} and cannot access Pod #${targetPodId}.`
@@ -60,7 +58,6 @@ export function authorizePodAccess(req, res, next) {
     return next();
   }
 
-  // Employees cannot access pod administrative endpoints
   return res.status(403).json({
     success: false,
     message: 'Employees do not have pod-level administration privileges.'
@@ -69,78 +66,76 @@ export function authorizePodAccess(req, res, next) {
 
 /**
  * Resource-Level Ownership Authorization Middleware
- * Ensures Employees can only view/modify their own personal data,
- * while Pod Leads can access their pod members, and Admins can access anyone.
  */
 export function authorizeOwnResource(paramKey = 'userId') {
-  return (req, res, next) => {
-    if (!req.user) {
-      return res.status(401).json({ success: false, message: 'Authentication required.' });
-    }
+  return async (req, res, next) => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({ success: false, message: 'Authentication required.' });
+      }
 
-    // Admins have organization-wide access
-    if (req.user.role === 'ADMIN') {
-      return next();
-    }
-
-    const targetUserId = parseInt(req.params[paramKey] || req.query[paramKey] || req.body[paramKey], 10);
-
-    if (!targetUserId) {
-      return res.status(400).json({
-        success: false,
-        message: 'Target user identifier missing from request context.'
-      });
-    }
-
-    // If target is the user themselves, allow
-    if (req.user.id === targetUserId) {
-      return next();
-    }
-
-    // If Pod Lead, verify target user belongs to their assigned pod
-    if (req.user.role === 'POD_LEAD') {
-      const membership = query.get(`
-        SELECT pod_id FROM pod_memberships WHERE user_id = ?
-      `, [targetUserId]);
-
-      if (membership && membership.pod_id === req.user.podId) {
+      if (req.user.role === 'ADMIN') {
         return next();
+      }
+
+      const rawUserId = req.params[paramKey] || req.query[paramKey] || req.body[paramKey];
+      const targetUserId = rawUserId !== undefined && rawUserId !== null && rawUserId !== '' ? String(rawUserId) : null;
+
+      if (!targetUserId) {
+        return res.status(400).json({
+          success: false,
+          message: 'Target user identifier missing from request context.'
+        });
+      }
+
+      if (String(req.user.id) === targetUserId) {
+        return next();
+      }
+
+      if (req.user.role === 'POD_LEAD' && mongoose.Types.ObjectId.isValid(targetUserId)) {
+        const membership = await PodMembership.findOne({ userId: targetUserId }).select('podId').lean();
+        if (membership && String(membership.podId) === String(req.user.podId)) {
+          return next();
+        }
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden. You can only access employees within your designated pod.'
+        });
       }
 
       return res.status(403).json({
         success: false,
-        message: 'Forbidden. You can only access employees within your designated pod.'
+        message: "Forbidden. You do not have permission to access another employee's private records."
+      });
+    } catch (err) {
+      console.error('[authorizeOwnResource Error]', err);
+      return res.status(500).json({
+        success: false,
+        message: 'Authorization check failed.'
       });
     }
-
-    // Standard employee attempting to access another user's record
-    return res.status(403).json({
-      success: false,
-      message: 'Forbidden. You do not have permission to access another employee\'s private records.'
-    });
   };
 }
 
 /**
- * Audit Logging Helper
+ * MongoDB Audit Logging Helper (writes exclusively to AuditLog collection)
  */
-export function logAuditEvent(
-  userId, 
-  action, 
-  entityType = 'SYSTEM', 
-  entityId = null, 
-  details = '', 
-  previousValue = null, 
-  newValue = null, 
+export async function logAuditEvent(
+  userId,
+  action,
+  entityType = 'SYSTEM',
+  entityId = null,
+  details = '',
+  previousValue = null,
+  newValue = null,
   reason = null
 ) {
   try {
+    if (!isMongoConnected()) return;
+
     let finalEntityType = entityType;
     let finalEntityId = entityId;
     let finalDetails = details;
-    let finalPrev = previousValue;
-    let finalNew = newValue;
-    let finalReason = reason;
 
     // Support flexible signature: (userId, action, details)
     if (arguments.length === 3 && typeof entityType === 'string') {
@@ -152,21 +147,30 @@ export function logAuditEvent(
       finalEntityId = null;
     }
 
-    query.run(`
-      INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details, previous_value, new_value, reason)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `, [
-      userId || null,
+    const serializedDetails =
+      typeof finalDetails === 'object' ? JSON.stringify(finalDetails) : finalDetails || '';
+    const serializedPrev = previousValue
+      ? typeof previousValue === 'object'
+        ? JSON.stringify(previousValue)
+        : String(previousValue)
+      : null;
+    const serializedNew = newValue
+      ? typeof newValue === 'object'
+        ? JSON.stringify(newValue)
+        : String(newValue)
+      : null;
+
+    await AuditLog.create({
+      userId: userId && mongoose.Types.ObjectId.isValid(String(userId)) ? userId : null,
       action,
-      finalEntityType || 'SYSTEM',
-      finalEntityId ? parseInt(finalEntityId, 10) : null,
-      typeof finalDetails === 'object' ? JSON.stringify(finalDetails) : (finalDetails || ''),
-      finalPrev ? (typeof finalPrev === 'object' ? JSON.stringify(finalPrev) : String(finalPrev)) : null,
-      finalNew ? (typeof finalNew === 'object' ? JSON.stringify(finalNew) : String(finalNew)) : null,
-      finalReason || null
-    ]);
+      entityType: finalEntityType || 'SYSTEM',
+      entityId: finalEntityId !== null && finalEntityId !== undefined ? String(finalEntityId) : null,
+      details: serializedDetails,
+      previousValue: serializedPrev,
+      newValue: serializedNew,
+      reason: reason || null
+    });
   } catch (err) {
-    // Audit logs table is optional; silently ignore if table is dropped
+    console.warn('[AuditLog Warning]', err.message);
   }
 }
-

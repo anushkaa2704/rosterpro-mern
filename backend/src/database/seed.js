@@ -1,202 +1,526 @@
 import bcrypt from 'bcryptjs';
-import { db, initSchema, query } from './db.js';
+import mongoose from 'mongoose';
+import { connectDB } from '../config/mongodb.js';
+import {
+  User,
+  Pod,
+  PodMembership,
+  Brand,
+  Process,
+  BrandProcess,
+  OperatingSchedule,
+  EmployeeAssignment,
+  CalendarHoliday,
+  WeeklyOff,
+  LeavePolicy,
+  EmployeeLeaveBalance,
+  LeaveRequest,
+  DAY_NAMES
+} from '../models/index.js';
 
+/**
+ * Legacy SQLite startup hook kept as a safe no-op during phased migration.
+ * Run `npm --prefix backend run seed` to populate MongoDB.
+ */
 export function seedDatabase() {
-  console.log('[Seed] Initializing database schema...');
-  initSchema();
-
-  query.exec('BEGIN TRANSACTION;');
-  try {
-    console.log('[Seed] Refreshing existing dataset...');
-    // Clean existing tables in reverse relational order
-    query.exec(`
-      DELETE FROM notifications;
-      DELETE FROM roster_schedules;
-      DELETE FROM roster_assignments;
-      DELETE FROM roster_coverage_gaps;
-      DELETE FROM roster_conflicts;
-      DELETE FROM roster_versions;
-      DELETE FROM rosters;
-      DELETE FROM employee_weekly_offs;
-      DELETE FROM employee_leave_balances;
-      DELETE FROM leave_policies;
-      DELETE FROM leave_requests;
-      DELETE FROM employee_assignments;
-      DELETE FROM calendar_holidays;
-      DELETE FROM operating_schedules;
-      DELETE FROM brand_processes;
-      DELETE FROM pod_memberships;
-      DELETE FROM processes;
-      DELETE FROM brands;
-      DELETE FROM pods;
-      DELETE FROM users;
-      DELETE FROM roles;
-    `);
-
-    console.log('[Seed] Seeding Roles...');
-    query.run(`INSERT INTO roles (id, name, description) VALUES 
-      (1, 'ADMIN', 'Super Admin with organization-wide administrative and scheduling control'),
-      (2, 'POD_LEAD', 'Pod Leader with supervisory access over assigned pod team members and schedules'),
-      (3, 'EMPLOYEE', 'Operational specialist with self-service schedule, shift, and leave access');
-    `);
-
-    console.log('[Seed] Hashing Super Admin password...');
-    const salt = bcrypt.genSaltSync(10);
-    const adminHash = bcrypt.hashSync('AdminPassword123!', salt);
-
-    console.log('[Seed] Seeding Super Admin (Sarah Jenkins)...');
-    const adminUser = query.run(`
-      INSERT INTO users (
-        employee_id, name, email, password_hash, role_id, phone, 
-        designation, department, employment_type, status, joining_date, work_location, admin_notes, is_active
-      )
-      VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-    `, [
-      'EMP-0001', 'Sarah Jenkins', 'admin@rosterpro.com', adminHash, '+1-555-0100',
-      'Operations Director', 'Operations Management', 'FULL_TIME', 'ACTIVE', '2024-01-15', 
-      'Headquarters (Mumbai)', 'Master admin with system-wide authorization'
-    ]);
-    const adminId = adminUser.lastInsertRowid;
-
-    console.log('[Seed] Seeding 3 Operational Pods...');
-    const pod1 = query.run(`
-      INSERT INTO pods (name, code, description, lead_id)
-      VALUES (?, ?, ?, NULL)
-    `, ['Pod Alpha - Omnichannel', 'POD-ALPHA', 'Dedicated to high-velocity omnichannel D2C consumer brands']);
-    const pod1Id = pod1.lastInsertRowid;
-
-    const pod2 = query.run(`
-      INSERT INTO pods (name, code, description, lead_id)
-      VALUES (?, ?, ?, NULL)
-    `, ['Pod Beta - Apparel & Lifestyle', 'POD-BETA', 'Specializing in fast-fashion, accessories and lifestyle support queues']);
-    const pod2Id = pod2.lastInsertRowid;
-
-    const pod3 = query.run(`
-      INSERT INTO pods (name, code, description, lead_id)
-      VALUES (?, ?, ?, NULL)
-    `, ['Pod Gamma - Health & Wellness', 'POD-GAMMA', 'Managing customer retention and fulfillment for wellness & nutrition brands']);
-    const pod3Id = pod3.lastInsertRowid;
-
-    console.log('[Seed] Seeding 4 Operational Processes...');
-    const pCS = query.run(`INSERT INTO processes (name, code, priority, description, status) VALUES ('Customer Support', 'CS', 'HIGH', 'Inbound omnichannel chat, ticket resolution, order inquiries', 'ACTIVE')`).lastInsertRowid;
-    const pACC = query.run(`INSERT INTO processes (name, code, priority, description, status) VALUES ('Abandoned Cart Conversion', 'ACC', 'CRITICAL', 'Real-time outbound WhatsApp and call recovery for dropped carts', 'ACTIVE')`).lastInsertRowid;
-    const pRET = query.run(`INSERT INTO processes (name, code, priority, description, status) VALUES ('Customer Retention', 'RETENTION', 'HIGH', 'Proactive churn mitigation, loyalty rewards and satisfaction surveys', 'ACTIVE')`).lastInsertRowid;
-    const pNDR = query.run(`INSERT INTO processes (name, code, priority, description, status) VALUES ('Non-Delivery Reports', 'NDR', 'CRITICAL', 'Courier logistics exception handling and address re-validation', 'ACTIVE')`).lastInsertRowid;
-
-    console.log('[Seed] Seeding 3 Core D2C Brands...');
-    const b1 = query.run(`
-      INSERT INTO brands (name, code, operating_calendar, allocation_type, sla_target, description, contact_email, contact_phone, status)
-      VALUES ('AuraStyle Fashion', 'AURA', '365_DAYS', 'DEDICATED', 100.0, '365-day high-volume apparel line requiring continuous coverage', 'support@aurastyle.com', '+91-22-6800-1001', 'ACTIVE')
-    `).lastInsertRowid;
-
-    const b2 = query.run(`
-      INSERT INTO brands (name, code, operating_calendar, allocation_type, sla_target, description, contact_email, contact_phone, status)
-      VALUES ('GlowSkin Organics', 'GLOW', 'EXCEPT_SUNDAYS', 'SHARED', 99.5, 'Skincare and cosmetics brand operating Monday through Saturday (Closed Sundays)', 'ops@glowskin.in', '+91-22-6800-1002', 'ACTIVE')
-    `).lastInsertRowid;
-
-    const b3 = query.run(`
-      INSERT INTO brands (name, code, operating_calendar, allocation_type, sla_target, description, contact_email, contact_phone, status)
-      VALUES ('UrbanKicks D2C', 'URBAN', 'EXCEPT_HOLIDAYS', 'DEDICATED', 100.0, 'Footwear and activewear brand running Monday to Saturday (Public Holidays Closed)', 'hello@urbankicks.co', '+91-22-6800-1003', 'ACTIVE')
-    `).lastInsertRowid;
-
-    console.log('[Seed] Seeding Configurable Brand Processes & Staffing Specs...');
-    const brandProcessConfigs = [
-      // AuraStyle (Brand 1): 4 processes (365 Days continuous coverage)
-      { brandId: b1, procId: pCS, cal: '365_DAYS', hours: '08:00 - 23:30', min: 2, target: 3, max: 5, cont: 1, notes: 'Continuous daily customer chat & voice queue' },
-      { brandId: b1, procId: pACC, cal: 'MON_TO_SAT', hours: '09:00 - 20:00', min: 1, target: 2, max: 3, cont: 0, notes: 'Cart recovery outbound calls except Sundays' },
-      { brandId: b1, procId: pRET, cal: 'MON_TO_FRI', hours: '09:00 - 18:00', min: 1, target: 1, max: 2, cont: 0, notes: 'VIP loyalty retention queue weekdays only' },
-      { brandId: b1, procId: pNDR, cal: 'MON_TO_SAT', hours: '09:00 - 19:00', min: 1, target: 2, max: 3, cont: 0, notes: 'Courier exception resolution desk' },
-
-      // GlowSkin (Brand 2): 4 processes (Closed Sundays)
-      { brandId: b2, procId: pCS, cal: 'MON_TO_SAT', hours: '09:00 - 19:00', min: 1, target: 2, max: 3, cont: 0, notes: 'Closed on Sundays by client policy' },
-      { brandId: b2, procId: pACC, cal: 'MON_TO_SAT', hours: '10:00 - 19:00', min: 1, target: 1, max: 2, cont: 0, notes: 'Monday to Saturday outbound desk' },
-      { brandId: b2, procId: pRET, cal: 'MON_TO_FRI', hours: '09:00 - 18:00', min: 1, target: 1, max: 2, cont: 0, notes: 'Weekdays customer feedback desk' },
-      { brandId: b2, procId: pNDR, cal: 'MON_TO_SAT', hours: '10:00 - 19:00', min: 1, target: 1, max: 2, cont: 0, notes: 'Warehouse delivery coordination' },
-
-      // UrbanKicks (Brand 3): 4 processes (Closed Sundays & Public Holidays)
-      { brandId: b3, procId: pCS, cal: 'MON_TO_SAT', hours: '08:00 - 22:00', min: 1, target: 2, max: 4, cont: 0, notes: 'Active Mon-Sat for sneaker drops' },
-      { brandId: b3, procId: pACC, cal: 'MON_TO_SAT', hours: '09:00 - 21:00', min: 1, target: 2, max: 3, cont: 0, notes: 'Weekend cart followups' },
-      { brandId: b3, procId: pRET, cal: 'MON_TO_SAT', hours: '10:00 - 18:00', min: 1, target: 1, max: 2, cont: 0, notes: 'Return & replacement concierge' },
-      { brandId: b3, procId: pNDR, cal: 'MON_TO_SAT', hours: '09:00 - 19:00', min: 1, target: 2, max: 3, cont: 0, notes: 'Fast logistics delivery exceptions' }
-    ];
-
-    const dayNames = ['SUNDAY', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY'];
-    for (const bpc of brandProcessConfigs) {
-      const res = query.run(`
-        INSERT INTO brand_processes (
-          brand_id, process_id, operating_hours, status, 
-          min_staffing, target_staffing, max_staffing, continuous_coverage, calendar_type, notes
-        )
-        VALUES (?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?)
-      `, [bpc.brandId, bpc.procId, bpc.hours, bpc.min, bpc.target, bpc.max, bpc.cont, bpc.cal, bpc.notes]);
-      
-      const bpId = res.lastInsertRowid;
-
-      // Seed 7-Day Operating Schedules
-      for (let day = 0; day <= 6; day++) {
-        let isOpen = 1;
-        let reqStaffing = bpc.min;
-
-        if (bpc.cal === 'MON_TO_SAT' && day === 0) {
-          isOpen = 0; // Sunday Closed
-          reqStaffing = 0;
-        } else if (bpc.cal === 'MON_TO_FRI' && (day === 0 || day === 6)) {
-          isOpen = 0; // Weekend Closed
-          reqStaffing = 0;
-        }
-
-        query.run(`
-          INSERT INTO operating_schedules (
-            brand_process_id, day_of_week, day_name, is_open, open_time, close_time, required_staffing
-          )
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-        `, [
-          bpId, 
-          day, 
-          dayNames[day], 
-          isOpen, 
-          isOpen ? '09:00' : null, 
-          isOpen ? '18:00' : null, 
-          reqStaffing
-        ]);
-      }
-    }
-
-    console.log('[Seed] Seeding Calendar Public Holidays...');
-    query.run(`
-      INSERT INTO calendar_holidays (brand_id, name, holiday_date, is_closed, description)
-      VALUES 
-        (NULL, 'Diwali Festival Holiday', '2026-11-12', 1, 'National gazetted public holiday celebration'),
-        (NULL, 'Guru Nanak Jayanti', '2026-11-24', 1, 'Public observance holiday'),
-        (NULL, 'National Thanksgiving Holiday', '2026-11-26', 1, 'Corporate observed public holiday')
-    `);
-
-    console.log('[Seed] Seeding Leave Policies...');
-    const leavePolicies = [
-      { type: 'CASUAL', name: 'Casual Leave (CL)', allowance: 12.0, is_paid: 1, carry: 0, desc: 'Short-notice personal leave' },
-      { type: 'SICK', name: 'Sick Leave (SL)', allowance: 10.0, is_paid: 1, carry: 0, desc: 'Medical and health recuperation' },
-      { type: 'EARNED', name: 'Earned / Annual Leave (EL)', allowance: 15.0, is_paid: 1, carry: 5, desc: 'Planned vacation and annual rest' },
-      { type: 'UNPAID', name: 'Leave Without Pay (LWP)', allowance: 30.0, is_paid: 0, carry: 0, desc: 'Extended absence without pay' },
-      { type: 'COMP_OFF', name: 'Compensatory Off', allowance: 10.0, is_paid: 1, carry: 0, desc: 'In lieu of approved weekend or holiday overtime' }
-    ];
-
-    for (const p of leavePolicies) {
-      query.run(`
-        INSERT INTO leave_policies (leave_type, name, annual_allowance, is_paid, carry_forward_max, requires_approval, description)
-        VALUES (?, ?, ?, ?, ?, 1, ?)
-      `, [p.type, p.name, p.allowance, p.is_paid, p.carry, p.desc]);
-    }
-
-    query.exec('COMMIT;');
-    console.log('[Seed] Complete! Successfully seeded 1 Admin, 3 Pods, 3 Brands, 4 Processes, and Operating Schedules.');
-  } catch (error) {
-    query.exec('ROLLBACK;');
-    console.error('[Seed Error] Transaction rolled back:', error);
-    throw error;
-  }
+  console.log('[Seed] Legacy SQLite auto-seed skipped. Run `npm --prefix backend run seed` to seed MongoDB.');
 }
 
-// Run direct execution if called as CLI script
+async function upsertUser({ email, password, ...fields }) {
+  const normalizedEmail = email.trim().toLowerCase();
+  const passwordHash = await bcrypt.hash(password, 10);
+
+  return User.findOneAndUpdate(
+    { email: normalizedEmail },
+    {
+      $set: {
+        ...fields,
+        email: normalizedEmail,
+        passwordHash,
+        isActive: true,
+        status: 'ACTIVE'
+      }
+    },
+    { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
+  );
+}
+
+/**
+ * Idempotent MongoDB Seeder (safe to run repeatedly)
+ */
+export async function seedMongoDB() {
+  const connected = await connectDB();
+  if (!connected) {
+    throw new Error('MongoDB is not connected. Set a valid MONGODB_URI in backend/.env before running seed.');
+  }
+
+  console.log('[Seed] Seeding demo users with bcrypt-hashed passwords...');
+  const adminUser = await upsertUser({
+    employeeId: 'EMP-0001',
+    name: 'Sarah Jenkins',
+    email: 'admin@rosterpro.com',
+    password: 'AdminPassword123!',
+    role: 'ADMIN',
+    phone: '+1-555-0100',
+    designation: 'Operations Director',
+    department: 'Operations Management',
+    employmentType: 'FULL_TIME',
+    joiningDate: new Date('2024-01-15'),
+    workLocation: 'Headquarters (Mumbai)',
+    adminNotes: 'Master admin with system-wide authorization',
+    isLead: false
+  });
+
+  const priyaLead = await upsertUser({
+    employeeId: 'EMP-0002',
+    name: 'Priya Sharma',
+    email: 'priya.lead@rosterpro.com',
+    password: 'PodLead123!',
+    role: 'POD_LEAD',
+    phone: '+91-98200-00102',
+    designation: 'Pod Lead / Supervisor',
+    department: 'Operations',
+    employmentType: 'FULL_TIME',
+    joiningDate: new Date('2024-03-01'),
+    workLocation: 'Headquarters (Mumbai)',
+    isLead: true
+  });
+
+  const rohanEmp = await upsertUser({
+    employeeId: 'EMP-0003',
+    name: 'Rohan Mehta',
+    email: 'rohan.mehta@rosterpro.com',
+    password: 'Employee123!',
+    role: 'EMPLOYEE',
+    phone: '+91-98200-00103',
+    designation: 'Customer Experience Specialist',
+    department: 'Operations',
+    employmentType: 'FULL_TIME',
+    joiningDate: new Date('2024-06-10'),
+    workLocation: 'Headquarters / Hybrid',
+    isLead: false
+  });
+
+  const ananyaEmp = await upsertUser({
+    employeeId: 'EMP-0004',
+    name: 'Ananya Verma',
+    email: 'ananya.verma@rosterpro.com',
+    password: 'Employee123!',
+    role: 'EMPLOYEE',
+    phone: '+91-98200-00104',
+    designation: 'Customer Experience Specialist',
+    department: 'Operations',
+    employmentType: 'FULL_TIME',
+    joiningDate: new Date('2024-07-01'),
+    workLocation: 'Headquarters / Hybrid',
+    isLead: false
+  });
+
+  const vikramEmp = await upsertUser({
+    employeeId: 'EMP-0005',
+    name: 'Vikram Nair',
+    email: 'vikram.nair@rosterpro.com',
+    password: 'Employee123!',
+    role: 'EMPLOYEE',
+    phone: '+91-98200-00105',
+    designation: 'Logistics & Retention Specialist',
+    department: 'Operations',
+    employmentType: 'FULL_TIME',
+    joiningDate: new Date('2024-08-15'),
+    workLocation: 'Headquarters / Hybrid',
+    isLead: false
+  });
+
+  console.log('[Seed] Seeding 3 Operational Pods...');
+  const podDefs = [
+    {
+      name: 'Pod Alpha - Omnichannel',
+      code: 'POD-ALPHA',
+      description: 'Dedicated to high-velocity omnichannel D2C consumer brands',
+      leadId: priyaLead._id
+    },
+    {
+      name: 'Pod Beta - Apparel & Lifestyle',
+      code: 'POD-BETA',
+      description: 'Specializing in fast-fashion, accessories and lifestyle support queues',
+      leadId: null
+    },
+    {
+      name: 'Pod Gamma - Health & Wellness',
+      code: 'POD-GAMMA',
+      description: 'Managing customer retention and fulfillment for wellness & nutrition brands',
+      leadId: null
+    }
+  ];
+
+  const podsByCode = new Map();
+  for (const podDef of podDefs) {
+    const pod = await Pod.findOneAndUpdate(
+      { code: podDef.code },
+      { $set: podDef },
+      { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
+    );
+    podsByCode.set(pod.code, pod);
+  }
+
+  const podAlpha = podsByCode.get('POD-ALPHA');
+  const podBeta = podsByCode.get('POD-BETA');
+  await User.updateOne({ _id: priyaLead._id }, { $set: { podId: podAlpha._id, isLead: true } });
+  await User.updateOne({ _id: rohanEmp._id }, { $set: { podId: podAlpha._id, isLead: false } });
+  await User.updateOne({ _id: ananyaEmp._id }, { $set: { podId: podAlpha._id, isLead: false } });
+  await User.updateOne({ _id: vikramEmp._id }, { $set: { podId: podBeta._id, isLead: false } });
+
+  await PodMembership.findOneAndUpdate(
+    { podId: podAlpha._id, userId: priyaLead._id },
+    { $set: { isLead: true } },
+    { upsert: true, returnDocument: 'after' }
+  );
+  await PodMembership.findOneAndUpdate(
+    { podId: podAlpha._id, userId: rohanEmp._id },
+    { $set: { isLead: false } },
+    { upsert: true, returnDocument: 'after' }
+  );
+  await PodMembership.findOneAndUpdate(
+    { podId: podAlpha._id, userId: ananyaEmp._id },
+    { $set: { isLead: false } },
+    { upsert: true, returnDocument: 'after' }
+  );
+  await PodMembership.findOneAndUpdate(
+    { podId: podBeta._id, userId: vikramEmp._id },
+    { $set: { isLead: false } },
+    { upsert: true, returnDocument: 'after' }
+  );
+
+  console.log('[Seed] Seeding 4 Operational Processes...');
+  const processDefs = [
+    {
+      name: 'Customer Support',
+      code: 'CS',
+      priority: 'HIGH',
+      description: 'Inbound omnichannel chat, ticket resolution, order inquiries',
+      status: 'ACTIVE'
+    },
+    {
+      name: 'Abandoned Cart Conversion',
+      code: 'ACC',
+      priority: 'CRITICAL',
+      description: 'Real-time outbound WhatsApp and call recovery for dropped carts',
+      status: 'ACTIVE'
+    },
+    {
+      name: 'Customer Retention',
+      code: 'RETENTION',
+      priority: 'HIGH',
+      description: 'Proactive churn mitigation, loyalty rewards and satisfaction surveys',
+      status: 'ACTIVE'
+    },
+    {
+      name: 'Non-Delivery Reports',
+      code: 'NDR',
+      priority: 'CRITICAL',
+      description: 'Courier logistics exception handling and address re-validation',
+      status: 'ACTIVE'
+    }
+  ];
+
+  const processesByCode = new Map();
+  for (const procDef of processDefs) {
+    const proc = await Process.findOneAndUpdate(
+      { code: procDef.code },
+      { $set: procDef },
+      { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
+    );
+    processesByCode.set(proc.code, proc);
+  }
+
+  console.log('[Seed] Seeding 3 Core D2C Brands...');
+  const brandDefs = [
+    {
+      name: 'AuraStyle Fashion',
+      code: 'AURA',
+      operatingCalendar: '365_DAYS',
+      allocationType: 'DEDICATED',
+      slaTarget: 100.0,
+      description: '365-day high-volume apparel line requiring continuous coverage',
+      contactEmail: 'support@aurastyle.com',
+      contactPhone: '+91-22-6800-1001',
+      status: 'ACTIVE'
+    },
+    {
+      name: 'GlowSkin Organics',
+      code: 'GLOW',
+      operatingCalendar: 'EXCEPT_SUNDAYS',
+      allocationType: 'SHARED',
+      slaTarget: 99.5,
+      description: 'Skincare and cosmetics brand operating Monday through Saturday (Closed Sundays)',
+      contactEmail: 'ops@glowskin.in',
+      contactPhone: '+91-22-6800-1002',
+      status: 'ACTIVE'
+    },
+    {
+      name: 'UrbanKicks D2C',
+      code: 'URBAN',
+      operatingCalendar: 'EXCEPT_HOLIDAYS',
+      allocationType: 'DEDICATED',
+      slaTarget: 100.0,
+      description: 'Footwear and activewear brand running Monday to Saturday (Public Holidays Closed)',
+      contactEmail: 'hello@urbankicks.co',
+      contactPhone: '+91-22-6800-1003',
+      status: 'ACTIVE'
+    }
+  ];
+
+  const brandsByCode = new Map();
+  for (const brandDef of brandDefs) {
+    const brand = await Brand.findOneAndUpdate(
+      { code: brandDef.code },
+      { $set: brandDef },
+      { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
+    );
+    brandsByCode.set(brand.code, brand);
+  }
+
+  console.log('[Seed] Seeding Brand-Process mappings & 7-day Operating Schedules...');
+  const bpConfigs = [
+    { brand: 'AURA', proc: 'CS', cal: '365_DAYS', hours: '08:00 - 23:30', min: 2, target: 3, max: 5, cont: true, notes: 'Continuous daily customer chat & voice queue' },
+    { brand: 'AURA', proc: 'ACC', cal: 'MON_TO_SAT', hours: '09:00 - 20:00', min: 1, target: 2, max: 3, cont: false, notes: 'Cart recovery outbound calls except Sundays' },
+    { brand: 'AURA', proc: 'RETENTION', cal: 'MON_TO_FRI', hours: '09:00 - 18:00', min: 1, target: 1, max: 2, cont: false, notes: 'VIP loyalty retention queue weekdays only' },
+    { brand: 'AURA', proc: 'NDR', cal: 'MON_TO_SAT', hours: '09:00 - 19:00', min: 1, target: 2, max: 3, cont: false, notes: 'Courier exception resolution desk' },
+
+    { brand: 'GLOW', proc: 'CS', cal: 'MON_TO_SAT', hours: '09:00 - 19:00', min: 1, target: 2, max: 3, cont: false, notes: 'Closed on Sundays by client policy' },
+    { brand: 'GLOW', proc: 'ACC', cal: 'MON_TO_SAT', hours: '10:00 - 19:00', min: 1, target: 1, max: 2, cont: false, notes: 'Monday to Saturday outbound desk' },
+    { brand: 'GLOW', proc: 'RETENTION', cal: 'MON_TO_FRI', hours: '09:00 - 18:00', min: 1, target: 1, max: 2, cont: false, notes: 'Weekdays customer feedback desk' },
+    { brand: 'GLOW', proc: 'NDR', cal: 'MON_TO_SAT', hours: '10:00 - 19:00', min: 1, target: 1, max: 2, cont: false, notes: 'Warehouse delivery coordination' },
+
+    { brand: 'URBAN', proc: 'CS', cal: 'MON_TO_SAT', hours: '08:00 - 22:00', min: 1, target: 2, max: 4, cont: false, notes: 'Active Mon-Sat for sneaker drops' },
+    { brand: 'URBAN', proc: 'ACC', cal: 'MON_TO_SAT', hours: '09:00 - 21:00', min: 1, target: 2, max: 3, cont: false, notes: 'Weekend cart followups' },
+    { brand: 'URBAN', proc: 'RETENTION', cal: 'MON_TO_SAT', hours: '10:00 - 18:00', min: 1, target: 1, max: 2, cont: false, notes: 'Return & replacement concierge' },
+    { brand: 'URBAN', proc: 'NDR', cal: 'MON_TO_SAT', hours: '09:00 - 19:00', min: 1, target: 2, max: 3, cont: false, notes: 'Fast logistics delivery exceptions' }
+  ];
+
+  let scheduleCount = 0;
+  for (const cfg of bpConfigs) {
+    const brand = brandsByCode.get(cfg.brand);
+    const proc = processesByCode.get(cfg.proc);
+
+    const bp = await BrandProcess.findOneAndUpdate(
+      { brandId: brand._id, processId: proc._id },
+      {
+        $set: {
+          operatingHours: cfg.hours,
+          status: 'ACTIVE',
+          minStaffing: cfg.min,
+          targetStaffing: cfg.target,
+          maxStaffing: cfg.max,
+          continuousCoverage: cfg.cont,
+          calendarType: cfg.cal,
+          notes: cfg.notes
+        }
+      },
+      { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
+    );
+
+    for (let day = 0; day <= 6; day++) {
+      let isOpen = true;
+      let requiredStaffing = cfg.min;
+
+      if (cfg.cal === 'MON_TO_SAT' && day === 0) {
+        isOpen = false;
+        requiredStaffing = 0;
+      } else if (cfg.cal === 'MON_TO_FRI' && (day === 0 || day === 6)) {
+        isOpen = false;
+        requiredStaffing = 0;
+      }
+
+      await OperatingSchedule.findOneAndUpdate(
+        { brandProcessId: bp._id, dayOfWeek: day },
+        {
+          $set: {
+            dayName: DAY_NAMES[day],
+            isOpen,
+            openTime: isOpen ? '09:00' : null,
+            closeTime: isOpen ? '18:00' : null,
+            requiredStaffing
+          }
+        },
+        { upsert: true, returnDocument: 'after' }
+      );
+      scheduleCount++;
+    }
+  }
+
+  console.log('[Seed] Seeding Employee Assignments & Weekly Offs for demo specialists...');
+  const aura = brandsByCode.get('AURA');
+  const glow = brandsByCode.get('GLOW');
+  const urban = brandsByCode.get('URBAN');
+  const cs = processesByCode.get('CS');
+  const acc = processesByCode.get('ACC');
+  const ndr = processesByCode.get('NDR');
+
+  const assignmentDefs = [
+    { userId: rohanEmp._id, brandId: aura._id, processId: cs._id, assignmentType: 'DEDICATED', isPrimary: true, startDate: '2024-06-10' },
+    { userId: rohanEmp._id, brandId: glow._id, processId: acc._id, assignmentType: 'SHARED', isPrimary: false, startDate: '2024-06-10' },
+    { userId: ananyaEmp._id, brandId: aura._id, processId: cs._id, assignmentType: 'DEDICATED', isPrimary: true, startDate: '2024-07-01' },
+    { userId: ananyaEmp._id, brandId: glow._id, processId: cs._id, assignmentType: 'SHARED', isPrimary: false, startDate: '2024-07-01' },
+    { userId: vikramEmp._id, brandId: urban._id, processId: ndr._id, assignmentType: 'DEDICATED', isPrimary: true, startDate: '2024-08-15' },
+    { userId: vikramEmp._id, brandId: aura._id, processId: acc._id, assignmentType: 'SHARED', isPrimary: false, startDate: '2024-08-15' }
+  ];
+  for (const a of assignmentDefs) {
+    await EmployeeAssignment.findOneAndUpdate(
+      { userId: a.userId, brandId: a.brandId, processId: a.processId },
+      {
+        $set: {
+          assignmentType: a.assignmentType,
+          isPrimary: a.isPrimary,
+          startDate: a.startDate,
+          status: 'ACTIVE'
+        }
+      },
+      { upsert: true, returnDocument: 'after' }
+    );
+  }
+
+  // Staggered weekly offs (creates realistic AuraStyle CS coverage gaps on Sun/Tue/Wed)
+  const weeklyOffDefs = [
+    { userId: rohanEmp._id, dayOfWeek: 0, dayName: 'SUNDAY', notes: 'Fixed Sunday weekly off' },
+    { userId: ananyaEmp._id, dayOfWeek: 2, dayName: 'TUESDAY', notes: 'Fixed Tuesday weekly off' },
+    { userId: vikramEmp._id, dayOfWeek: 3, dayName: 'WEDNESDAY', notes: 'Fixed Wednesday weekly off' }
+  ];
+  for (const w of weeklyOffDefs) {
+    await WeeklyOff.findOneAndUpdate(
+      { userId: w.userId, offType: 'FIXED', dayOfWeek: w.dayOfWeek },
+      {
+        $set: {
+          dayName: w.dayName,
+          effectiveFrom: '2024-01-01',
+          effectiveTo: null,
+          isActive: true,
+          notes: w.notes
+        }
+      },
+      { upsert: true, returnDocument: 'after' }
+    );
+  }
+
+  console.log('[Seed] Seeding Calendar Public Holidays...');
+  const holidays = [
+    {
+      name: 'Diwali Festival Holiday',
+      holidayDate: '2026-11-12',
+      isClosed: true,
+      description: 'National gazetted public holiday celebration'
+    },
+    {
+      name: 'Guru Nanak Jayanti',
+      holidayDate: '2026-11-24',
+      isClosed: true,
+      description: 'Public observance holiday'
+    },
+    {
+      name: 'National Thanksgiving Holiday',
+      holidayDate: '2026-11-26',
+      isClosed: true,
+      description: 'Corporate observed public holiday'
+    }
+  ];
+  for (const h of holidays) {
+    await CalendarHoliday.findOneAndUpdate(
+      { name: h.name, holidayDate: h.holidayDate, brandId: null, brandProcessId: null },
+      { $set: h },
+      { upsert: true, returnDocument: 'after' }
+    );
+  }
+
+  console.log('[Seed] Seeding Leave Policies, Balances & Sample Leave Requests...');
+  const policyDefs = [
+    { leaveType: 'CASUAL', name: 'Casual Leave (CL)', annualAllowance: 12.0, isPaid: true, carryForwardMax: 0, requiresApproval: true, description: 'Short-notice personal leave' },
+    { leaveType: 'SICK', name: 'Sick Leave (SL)', annualAllowance: 10.0, isPaid: true, carryForwardMax: 0, requiresApproval: true, description: 'Medical and health recuperation' },
+    { leaveType: 'EARNED', name: 'Earned / Annual Leave (EL)', annualAllowance: 15.0, isPaid: true, carryForwardMax: 5, requiresApproval: true, description: 'Planned vacation and annual rest' },
+    { leaveType: 'UNPAID', name: 'Leave Without Pay (LWP)', annualAllowance: 30.0, isPaid: false, carryForwardMax: 0, requiresApproval: true, description: 'Extended absence without pay' },
+    { leaveType: 'COMP_OFF', name: 'Compensatory Off', annualAllowance: 10.0, isPaid: true, carryForwardMax: 0, requiresApproval: true, description: 'In lieu of approved weekend or holiday overtime' }
+  ];
+  for (const p of policyDefs) {
+    await LeavePolicy.findOneAndUpdate(
+      { leaveType: p.leaveType },
+      { $set: p },
+      { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
+    );
+  }
+
+  const demoEmployees = [rohanEmp, ananyaEmp, vikramEmp];
+  for (const emp of demoEmployees) {
+    for (const p of policyDefs) {
+      await EmployeeLeaveBalance.findOneAndUpdate(
+        { userId: emp._id, leaveType: p.leaveType, year: 2026 },
+        {
+          $setOnInsert: {
+            allocatedDays: p.annualAllowance,
+            usedDays: 0,
+            pendingDays: 0,
+            remainingDays: p.annualAllowance
+          }
+        },
+        { upsert: true, returnDocument: 'after' }
+      );
+    }
+  }
+
+  // 1 Approved leave (Rohan: Nov 18–19, 2026) — affects Nov 2026 roster eligibility
+  await LeaveRequest.findOneAndUpdate(
+    { userId: rohanEmp._id, startDate: '2026-11-18', endDate: '2026-11-19' },
+    {
+      $setOnInsert: {
+        leaveType: 'CASUAL',
+        durationDays: 2,
+        isHalfDay: false,
+        halfDayPeriod: null,
+        reason: 'Family function out of town',
+        status: 'APPROVED',
+        approverId: adminUser._id,
+        reviewedBy: adminUser._id,
+        approvalComments: 'Approved — covered by Ananya',
+        reviewNotes: 'Approved — covered by Ananya',
+        reviewedAt: new Date('2026-11-01T10:00:00Z')
+      }
+    },
+    { upsert: true, returnDocument: 'after' }
+  );
+
+  // 1 Pending leave (Ananya: Nov 25, 2026) — ready for approval/rejection testing
+  await LeaveRequest.findOneAndUpdate(
+    { userId: ananyaEmp._id, startDate: '2026-11-25', endDate: '2026-11-25' },
+    {
+      $setOnInsert: {
+        leaveType: 'SICK',
+        durationDays: 1,
+        isHalfDay: false,
+        halfDayPeriod: null,
+        reason: 'Dental appointment and recovery',
+        status: 'PENDING',
+        podLeadRecommendation: 'APPROVE'
+      }
+    },
+    { upsert: true, returnDocument: 'after' }
+  );
+
+  console.log(
+    `[Seed] Complete! Seeded 5 demo users (${adminUser.email}, ${priyaLead.email}, ${rohanEmp.email}, ${ananyaEmp.email}, ${vikramEmp.email}), ` +
+      `3 pods, 4 processes, 3 brands, ${bpConfigs.length} brand-processes, ${scheduleCount} schedules, ` +
+      `${assignmentDefs.length} assignments, ${weeklyOffDefs.length} weekly offs, ${holidays.length} holidays, ` +
+      `${policyDefs.length} leave policies, and 2 sample leave requests.`
+  );
+}
+
+// Run directly when executed from CLI: `node src/database/seed.js`
 if (process.argv[1] && process.argv[1].endsWith('seed.js')) {
-  seedDatabase();
+  seedMongoDB()
+    .catch((err) => {
+      console.error('[Seed Error]', err);
+      process.exitCode = 1;
+    })
+    .finally(async () => {
+      if (mongoose.connection.readyState !== 0) {
+        await mongoose.disconnect();
+      }
+    });
 }
