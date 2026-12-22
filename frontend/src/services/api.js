@@ -116,7 +116,7 @@ export const processApi = {
 
 // Operating Calendar & Staffing API (Phase 3)
 export const calendarApi = {
-  getAllHolidays: (month) => api.get('/calendars/holidays/all', { params: { month } }),
+  getAllHolidays: (month) => api.get('/calendar/holidays/all', { params: { month } }),
   getCalendar: (processId, brandId) => api.get(`/processes/${processId}/calendar`, { params: { brandId } }),
   updateWeeklySchedule: (processId, data, brandId) => api.put(`/processes/${processId}/calendar`, data, { params: { brandId } }),
   getCalendarPreview: (processId, month, brandId) => api.get(`/processes/${processId}/calendar/preview`, { params: { month, brandId } }),
@@ -199,7 +199,7 @@ export const notificationApi = {
 };
 
 export const rosterApi = {
-  getHolidays: (month) => api.get('/calendars/holidays/all', { params: { month } }),
+  getHolidays: (month) => api.get('/calendar/holidays/all', { params: { month } }),
   preValidate: (data) => api.post('/rosters/pre-validate', data),
   generate: (data) => api.post('/rosters/generate', data),
   getRosters: (params) => api.get('/rosters', { params }),

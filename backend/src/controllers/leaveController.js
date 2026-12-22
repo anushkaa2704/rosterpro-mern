@@ -14,6 +14,36 @@ function isValidId(val) {
   return Boolean(val) && mongoose.Types.ObjectId.isValid(String(val));
 }
 
+function isValidCalendarDate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+async function ensurePodLeadLeaveScope(req, res, leave) {
+  if (req.user.role !== 'POD_LEAD') return true;
+  if (!isValidId(req.user.podId)) {
+    res.status(403).json({
+      success: false,
+      message: 'Forbidden. You are not assigned to a pod.'
+    });
+    return false;
+  }
+
+  const membership = await PodMembership.exists({
+    userId: leave.userId,
+    podId: req.user.podId
+  });
+  if (!membership) {
+    res.status(403).json({
+      success: false,
+      message: 'Forbidden. You can only review leave requests for your assigned pod members.'
+    });
+    return false;
+  }
+  return true;
+}
+
 function calculateDays(startDateStr, endDateStr, isHalfDay = false) {
   if (isHalfDay) return 0.5;
   const start = new Date(startDateStr);
@@ -304,11 +334,11 @@ export const leaveController = {
           : req.user.id;
 
       const leaveType = (req.body.leaveType || req.body.leave_type || 'CASUAL').toUpperCase();
-      const startDate = (req.body.startDate || req.body.start_date || '').slice(0, 10);
-      const endDate = (req.body.endDate || req.body.end_date || startDate).slice(0, 10);
+      const startDate = req.body.startDate ?? req.body.start_date ?? '';
+      const endDate = req.body.endDate ?? req.body.end_date ?? startDate;
       const isHalfDay = Boolean(req.body.isHalfDay ?? req.body.is_half_day);
       const halfDayPeriod = isHalfDay ? (req.body.halfDayPeriod || req.body.half_day_period || 'FIRST_HALF') : null;
-      const reason = (req.body.reason || '').trim();
+      const reason = typeof req.body.reason === 'string' ? req.body.reason.trim() : '';
 
       if (!startDate || !endDate || !reason) {
         return res.status(400).json({
@@ -317,10 +347,30 @@ export const leaveController = {
         });
       }
 
+      if (!isValidCalendarDate(startDate) || !isValidCalendarDate(endDate)) {
+        return res.status(400).json({
+          success: false,
+          message: 'startDate and endDate must be valid calendar dates in YYYY-MM-DD format.'
+        });
+      }
+
       if (endDate < startDate) {
         return res.status(400).json({
           success: false,
           message: 'End date cannot precede start date.'
+        });
+      }
+
+      const overlappingLeave = await LeaveRequest.exists({
+        userId: targetUserId,
+        status: { $in: ['PENDING', 'RECOMMENDED', 'APPROVED'] },
+        startDate: { $lte: endDate },
+        endDate: { $gte: startDate }
+      });
+      if (overlappingLeave) {
+        return res.status(409).json({
+          success: false,
+          message: 'This leave request overlaps an existing pending, recommended, or approved leave request.'
         });
       }
 
@@ -468,6 +518,7 @@ export const leaveController = {
       if (!leave) {
         return res.status(404).json({ success: false, message: 'Leave request not found.' });
       }
+      if (!(await ensurePodLeadLeaveScope(req, res, leave))) return;
 
       if (leave.status === 'APPROVED') {
         return res.status(400).json({ success: false, message: 'Leave request is already approved.' });
@@ -545,6 +596,7 @@ export const leaveController = {
       if (!leave) {
         return res.status(404).json({ success: false, message: 'Leave request not found.' });
       }
+      if (!(await ensurePodLeadLeaveScope(req, res, leave))) return;
 
       if (leave.status === 'REJECTED') {
         return res.status(400).json({ success: false, message: 'Leave request is already rejected.' });

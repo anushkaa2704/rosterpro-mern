@@ -133,7 +133,7 @@ export default function InteractiveRosterScroller() {
             </h3>
 
             <p className="text-xs sm:text-sm text-[#C5C5C8] leading-relaxed">
-              Real-time heuristic evaluation running inside the browser & SQLite backend. No spreadsheets. No double booking. Complete mathematical certainty.
+              Real-time heuristic evaluation with the MongoDB-backed roster engine. No spreadsheets. No double booking.
             </p>
 
             <div className="flex items-center gap-3 pt-2">

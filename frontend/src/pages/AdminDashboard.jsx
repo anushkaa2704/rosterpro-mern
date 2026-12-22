@@ -228,7 +228,7 @@ export default function AdminDashboard() {
       {loading ? (
         <div className="py-24 text-center">
           <div className="w-8 h-8 border-2 border-[#C3073F] border-t-transparent rounded-full animate-spin mx-auto mb-3" />
-          <p className="text-xs text-[#9CA3AF]">Loading organization data from SQLite relational database...</p>
+          <p className="text-xs text-[#9CA3AF]">Loading organization data from MongoDB Atlas...</p>
         </div>
       ) : (
         <>

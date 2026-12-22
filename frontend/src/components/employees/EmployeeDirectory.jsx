@@ -614,7 +614,7 @@ export default function EmployeeDirectory({ isPodLeadScoped = false, onEmployeeC
             </div>
 
             <p className="text-xs text-[#9CA3AF] leading-relaxed">
-              Are you sure you want to permanently delete this account? This will cascade and cleanly remove all pod memberships, brand assignments, shifts, and leave records from SQLite. Organization graphs will update immediately.
+              Are you sure you want to permanently delete this account? This will cascade and cleanly remove all pod memberships, brand assignments, shifts, and leave records from the database. Organization graphs will update immediately.
             </p>
 
             <div className="flex items-center justify-end gap-3 pt-2">

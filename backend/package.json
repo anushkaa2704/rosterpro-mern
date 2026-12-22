@@ -7,10 +7,7 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
-    "seed": "node src/database/seed.js",
-    "db:scenario": "node src/database/seed-rubric-scenario.js",
-    "db:inspect": "node src/database/inspect-db.js",
-    "test:e2e": "node src/database/verify-rubric-e2e.js"
+    "seed": "node src/database/seed.js"
   },
   "engines": {
     "node": ">=22.5.0"

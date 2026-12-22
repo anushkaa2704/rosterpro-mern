@@ -7,7 +7,15 @@ import { authenticateUser } from '../middleware/auth.js';
 const router = Router();
 
 router.post('/login', authController.login);
-router.post('/demo-login', authController.demoLogin);
+router.post('/demo-login', (req, res, next) => {
+  if (!(process.env.NODE_ENV !== 'production' && process.env.ENABLE_DEMO_LOGIN !== 'false')) {
+    return res.status(403).json({
+      success: false,
+      message: 'Demo login is disabled.'
+    });
+  }
+  return next();
+}, authController.demoLogin);
 router.get('/me', authenticateUser, authController.getMe);
 router.post('/logout', async (req, res) => {
   // Graceful logout even if token is missing, expired, invalid, or MongoDB is offline

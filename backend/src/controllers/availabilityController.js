@@ -14,6 +14,76 @@ function isValidId(val) {
   return Boolean(val) && mongoose.Types.ObjectId.isValid(String(val));
 }
 
+async function getScopedUserIds(req, res, targetUserId = null) {
+  if (req.user.role === 'ADMIN') return null;
+
+  if (req.user.role === 'EMPLOYEE') {
+    if (targetUserId && String(targetUserId) !== String(req.user.id)) {
+      res.status(403).json({ success: false, message: 'Forbidden. You can only access your own availability.' });
+      return false;
+    }
+    return [req.user.id];
+  }
+
+  if (req.user.role === 'POD_LEAD') {
+    if (!isValidId(req.user.podId)) {
+      res.status(403).json({ success: false, message: 'Forbidden. You are not assigned to a pod.' });
+      return false;
+    }
+
+    const memberIds = await PodMembership.distinct('userId', { podId: req.user.podId });
+    const allowedIds = [...new Set([req.user.id, ...memberIds.map(String)])];
+    if (targetUserId && !allowedIds.includes(String(targetUserId))) {
+      res.status(403).json({ success: false, message: 'Forbidden. Employee is not in your assigned pod.' });
+      return false;
+    }
+    return allowedIds;
+  }
+
+  res.status(403).json({ success: false, message: 'Forbidden.' });
+  return false;
+}
+
+async function buildAvailabilityUserFilter(req, res, podId, brandId) {
+  if (podId && !isValidId(podId)) {
+    res.status(400).json({ success: false, message: 'Invalid pod ID.' });
+    return false;
+  }
+  if (brandId && !isValidId(brandId)) {
+    res.status(400).json({ success: false, message: 'Invalid brand ID.' });
+    return false;
+  }
+  if (
+    podId &&
+    req.user.role !== 'ADMIN' &&
+    String(podId) !== String(req.user.podId)
+  ) {
+    res.status(403).json({ success: false, message: 'Forbidden. You can only access your assigned pod.' });
+    return false;
+  }
+
+  const scopedIds = await getScopedUserIds(req, res);
+  if (scopedIds === false) return false;
+
+  let filterIds = null;
+  if (podId) {
+    filterIds = await PodMembership.distinct('userId', { podId });
+  } else if (brandId) {
+    filterIds = await EmployeeAssignment.distinct('userId', { brandId, status: 'ACTIVE' });
+  }
+
+  if (scopedIds !== null) {
+    const scopedSet = new Set(scopedIds.map(String));
+    filterIds = filterIds === null
+      ? scopedIds
+      : filterIds.filter((id) => scopedSet.has(String(id)));
+  }
+
+  const userFilter = { isActive: true, role: { $in: ['EMPLOYEE', 'POD_LEAD'] } };
+  if (filterIds !== null) userFilter._id = { $in: filterIds };
+  return userFilter;
+}
+
 function resolveStatusForUserDate(date, { leaves, compOffs, weeklyOffs, restrictions }) {
   const dow = new Date(date).getDay();
 
@@ -76,14 +146,8 @@ export const availabilityController = {
       const date = (req.query.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
       const { podId, brandId } = req.query;
 
-      const userFilter = { isActive: true, role: { $in: ['EMPLOYEE', 'POD_LEAD'] } };
-      if (isValidId(podId)) {
-        const ids = await PodMembership.distinct('userId', { podId });
-        userFilter._id = { $in: ids };
-      } else if (isValidId(brandId)) {
-        const ids = await EmployeeAssignment.distinct('userId', { brandId, status: 'ACTIVE' });
-        userFilter._id = { $in: ids };
-      }
+      const userFilter = await buildAvailabilityUserFilter(req, res, podId, brandId);
+      if (userFilter === false) return;
 
       const users = await User.find(userFilter).select('name employeeId email status').sort({ name: 1 }).lean();
       const userIds = users.map((u) => u._id);
@@ -117,6 +181,8 @@ export const availabilityController = {
     try {
       const { userId } = req.params;
       if (!isValidId(userId)) return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+      const scopedIds = await getScopedUserIds(req, res, userId);
+      if (scopedIds === false) return;
 
       const year = parseInt(req.query.year, 10) || new Date().getFullYear();
       const month = parseInt(req.query.month, 10) || new Date().getMonth() + 1;
@@ -148,14 +214,13 @@ export const availabilityController = {
       const startDate = `${monthStr}-01`;
       const endDate = `${monthStr}-${String(daysInMonth).padStart(2, '0')}`;
 
-      const userFilter = { isActive: true, role: { $in: ['EMPLOYEE', 'POD_LEAD'] } };
-      if (isValidId(req.query.podId)) {
-        const ids = await PodMembership.distinct('userId', { podId: req.query.podId });
-        userFilter._id = { $in: ids };
-      } else if (isValidId(req.query.brandId)) {
-        const ids = await EmployeeAssignment.distinct('userId', { brandId: req.query.brandId, status: 'ACTIVE' });
-        userFilter._id = { $in: ids };
-      }
+      const userFilter = await buildAvailabilityUserFilter(
+        req,
+        res,
+        req.query.podId,
+        req.query.brandId
+      );
+      if (userFilter === false) return;
 
       const users = await User.find(userFilter).select('name employeeId').sort({ name: 1 }).lean();
       const userIds = users.map((u) => u._id);
@@ -194,6 +259,8 @@ export const availabilityController = {
       if (!isValidId(userId) || !startDate) {
         return res.status(400).json({ success: false, message: 'userId and startDate are required.' });
       }
+      const scopedIds = await getScopedUserIds(req, res, userId);
+      if (scopedIds === false) return;
       const assignments = await EmployeeAssignment.find({ userId, status: 'ACTIVE' })
         .populate('brandId', 'name code')
         .populate('processId', 'name code')
@@ -224,6 +291,8 @@ export const availabilityController = {
       if (!isValidId(userId) || !date) {
         return res.status(400).json({ success: false, message: 'userId and date are required.' });
       }
+      const scopedIds = await getScopedUserIds(req, res, userId);
+      if (scopedIds === false) return;
       const data = await fetchUserData([userId], date, date);
       const resolved = resolveStatusForUserDate(date, data);
       return res.json({
@@ -240,10 +309,16 @@ export const availabilityController = {
   getRestrictions: async (req, res) => {
     try {
       const filter = { isActive: true };
-      if (req.query.userId && isValidId(req.query.userId)) {
-        filter.userId = req.query.userId;
-      } else if (req.user.role === 'EMPLOYEE') {
-        filter.userId = req.user.id;
+      const requestedUserId = req.query.userId || null;
+      if (requestedUserId && !isValidId(requestedUserId)) {
+        return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+      }
+      const scopedIds = await getScopedUserIds(req, res, requestedUserId);
+      if (scopedIds === false) return;
+      if (requestedUserId) {
+        filter.userId = requestedUserId;
+      } else if (scopedIds !== null) {
+        filter.userId = { $in: scopedIds };
       }
       const docs = await AvailabilityRestriction.find(filter).sort({ startDate: 1 }).lean();
       return res.json({

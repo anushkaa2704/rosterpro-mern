@@ -5,6 +5,7 @@ export const AUDIT_ACTIONS = [
   // Auth
   'LOGIN_SUCCESS',
   'LOGOUT',
+  'DEMO_LOGIN',
   // Leave Policies & Leave Workflow
   'CREATE_LEAVE_POLICY',
   'UPDATE_LEAVE_POLICY',

@@ -266,6 +266,14 @@ export const authController = {
         { expiresIn: config.jwtExpiresIn }
       );
 
+      await logAuditEvent(
+        userId,
+        'DEMO_LOGIN',
+        'AUTH',
+        userId,
+        `Demo login succeeded for ${targetUser.email} (${targetUser.role})`
+      );
+
       return res.json({
         success: true,
         message: 'Demo login successful.',

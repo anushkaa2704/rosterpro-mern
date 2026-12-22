@@ -18,14 +18,6 @@ import {
   DAY_NAMES
 } from '../models/index.js';
 
-/**
- * Legacy SQLite startup hook kept as a safe no-op during phased migration.
- * Run `npm --prefix backend run seed` to populate MongoDB.
- */
-export function seedDatabase() {
-  console.log('[Seed] Legacy SQLite auto-seed skipped. Run `npm --prefix backend run seed` to seed MongoDB.');
-}
-
 async function upsertUser({ email, password, ...fields }) {
   const normalizedEmail = email.trim().toLowerCase();
   const passwordHash = await bcrypt.hash(password, 10);

@@ -1,90 +1,121 @@
-# RosterPro — Smart Workforce & Roster Management System
+# RosterPro - Smart Workforce & Roster Management System
 
-> **Enterprise workforce scheduling and operational calendar governance engine built for multi-brand D2C customer operations.**  
-> Developed by **Anushka Patil** for multi-brand D2C customer operations.
+RosterPro helps multi-brand customer operations teams plan staff schedules, manage leave, and keep operational calendars aligned. It replaces spreadsheet-based coordination with a role-scoped roster, leave, and workforce management workflow.
 
----
+## Features and User Workflows
 
-## ⚡ Quick Start
+- **Admin:** manage employees, pods, brands, processes, policies, and calendars; generate, validate, publish, and regenerate rosters; review leave; inspect coverage, conflicts, analytics, and audit logs.
+- **Pod Lead:** view pod members and rosters, review leave recommendations, and submit roster change requests for their pod.
+- **Employee:** view their profile and roster, manage availability, submit or cancel leave requests, and view leave balances.
+- Role-based access control scopes employee and pod-lead access; admins have organization-wide management access.
+- Roster assignments are protected by a MongoDB compound unique index on roster version, user, and date. Roster generation and validation use MongoDB transactions.
 
-### 1. Prerequisites
-- **Node.js**: v20+ or v22+
-- **npm** or **pnpm**
+## Technologies
 
-### 2. Backend Setup
-```bash
-cd backend
-npm install
-node src/database/seed.js   # Initializes and seeds relational database
-node src/server.js          # Starts API server on http://localhost:5000
+- MongoDB Atlas and Mongoose
+- Node.js (v22.5 or later) and Express.js
+- React 19, Vite, Tailwind CSS v4, and Axios
+- JWT authentication and bcrypt password hashing
+
+## Application Architecture
+
+```text
+backend/src/
+  config/       MongoDB connection and runtime configuration
+  controllers/  HTTP request handlers
+  database/     MongoDB seed script
+  middleware/   Authentication, authorization, and audit helpers
+  models/       Mongoose schemas and model exports
+  routes/       Express API routes
+  services/     Roster generation, validation, coverage, and conflict logic
+  server.js     Express app, MongoDB connection, and route mounting
+frontend/src/
+  components/   Shared and feature-specific UI
+  pages/        Application pages
+  services/     API clients and browser-side service helpers
 ```
 
-### 3. Frontend Setup
-```bash
-cd frontend
-npm install
-npm run dev                 # Starts Vite dev server on http://localhost:5173
+The browser calls the API through the Axios client in `frontend/src/services/api.js`. Express mounts the route modules in `backend/src/server.js`; authentication and role checks guard routes before controllers and roster services access Mongoose models. Models persist application data in MongoDB Atlas, and controllers return JSON responses to the client.
+
+## Setup and Installation
+
+### Prerequisites
+
+- Node.js v22.5 or later and npm
+- MongoDB Atlas cluster and database user, with network access enabled for your development machine
+
+### Configure environment
+
+From the repository root, copy both example files:
+
+```powershell
+Copy-Item backend/.env.example backend/.env
+Copy-Item frontend/.env.example frontend/.env
 ```
 
----
+In `backend/.env`, replace the placeholders:
 
-## 🔑 Demo Personas & Credentials
-
-| Role | Name | Email | Password | Access Scope |
-|---|---|---|---|---|
-| **Super Admin** | Sarah Jenkins | `admin@rosterpro.com` | `Admin123!` | Full organizational governance & roster publishing |
-| **Pod Lead** | Priya Sharma | `priya.lead@rosterpro.com` | `PodLead123!` | Pod Beta supervision (team schedules & leaves) |
-| **Frontline Specialist** | Rohan Mehta | `rohan.mehta@rosterpro.com` | `Employee123!` | Personal shift schedule, leave & comp-off claims |
-
-*(Note: You can also use the **1-Click Demo Persona Switcher** in the app header to switch roles instantly without typing credentials.)*
-
----
-
-## 🏗️ Core Architecture & Principles
-
-1. **Heterogeneous Brand Calendars**:
-   - Models independent operating hours per brand (e.g. AuraStyle 24/7/365 continuous vs GlowSkin closed on Sundays).
-   - Staff are never scheduled on closed days or uncontracted hours.
-
-2. **80/20 Pod Structure**:
-   - 80% of specialists are dedicated to their primary brand for deep process expertise.
-   - 20% form a shared cross-trained floater pool (Customer Support, Abandoned Cart, Retention, NDR) to absorb leave surges.
-
-3. **Deterministic Heuristic Solver (< 1.5s)**:
-   - Solves full-month schedules in under 1.5 seconds.
-   - Enforces statutory 12-hour rest periods and maximum consecutive working day limits.
-   - Zero double-bookings backed by relational database constraint: `UNIQUE(roster_version_id, user_id, date)`.
-
-4. **Truth in Scheduling (Zero Phantom Data)**:
-   - When required staffing exceeds available eligible headcount, the system explicitly logs an auditable deficit in `roster_coverage_gaps` rather than creating phantom assignments.
-
-5. **3-Tier Role-Based Access Control (RBAC)**:
-   - Strict separation of responsibilities between Super Admins, Pod Leads, and Frontline Specialists with anti-escalation and self-approval guards.
-
----
-
-## 🧪 Automated Verification & Database Inspection
-
-To verify the system or inspect live relational tables:
-
-```bash
-cd backend
-
-# Inspect database tables, users, pods, and assignments in real-time
-npm run db:inspect
-
-# Re-seed the clean assessment scenario baseline
-npm run db:scenario
-
-# Run end-to-end automated rubric verification (start server with 'npm start' first)
-npm run test:e2e
+```dotenv
+MONGODB_URI=mongodb+srv://<user>:<pass>@<cluster>/<database>?retryWrites=true&w=majority
+JWT_SECRET=<a-long-random-private-secret>
 ```
 
----
+Keep both `.env` files private and out of Git. The frontend's `VITE_API_BASE_URL` defaults to `http://localhost:5000/api`; change it in `frontend/.env` only if your backend uses a different URL.
 
-## 💻 Tech Stack
+## Run the Application
 
-- **Frontend**: React 19, Vite, Tailwind CSS v4, Lucide Icons, GSAP (Masked continuous fluid motion)
-- **Backend**: Node.js, Express.js, JWT Authentication, Bcrypt
-- **Database**: SQLite3 (`node:sqlite`) with strict foreign keys (`PRAGMA foreign_keys = ON;`)
-- **Theme**: Luxury obsidian dark mode (`#1A1A1D`, `#202024`) with crimson accents (`#950740`, `#C3073F`)
+Install dependencies, then seed the configured MongoDB database:
+
+```powershell
+npm --prefix backend install
+npm --prefix frontend install
+npm --prefix backend run seed
+```
+
+Start the backend and frontend in separate terminals:
+
+```powershell
+npm --prefix backend run dev
+```
+
+```powershell
+npm --prefix frontend run dev
+```
+
+The backend listens on `http://localhost:5000`; its MongoDB status is reported at `http://localhost:5000/api/health`. Vite prints the frontend URL when its development server starts.
+
+## Seeded Evaluation Accounts
+
+Run the seed command against your configured development database before using these credentials.
+
+| Role | Email | Password |
+|---|---|---|
+| Admin | `admin@rosterpro.com` | `AdminPassword123!` |
+| Pod Lead | `priya.lead@rosterpro.com` | `PodLead123!` |
+| Employee | `rohan.mehta@rosterpro.com` | `Employee123!` |
+
+These are evaluation credentials, not production credentials. Replace or disable seeded accounts before using a non-disposable environment.
+
+## Screenshots and Demo
+
+**Submission placeholder:** screenshots and a hosted demonstration link are not included yet. Add screenshots of the Admin, Pod Lead, and Employee workflows here before submission if available.
+
+## AI Development Experience (Code0)
+
+Code0 (`frigga.code0`) supported repository exploration, implementation, and verification. Its suggestions were checked against the source, routes, configuration, and available build/static checks.
+
+| Activity | How Code0 helped | What was independently verified | Final outcome |
+|---|---|---|---|
+| Architecture discovery and end-to-end roster flow trace | Traced persistence, routes, and roster generation and surfaced that legacy SQLite/MySQL traces conflicted with the MongoDB requirement. | Backend configuration, Mongoose models, server connection, and generation flow were inspected; runtime imports and scripts were searched. | Confirmed MongoDB/Mongoose persistence and removed the obsolete SQL runtime artifacts. |
+| Planned MERN migration design | Flagged the ESM-versus-CommonJS compatibility risk, versioned booking uniqueness, replica-set transaction requirement, and API response-casing parity. | ESM imports/exports, `{ rosterVersionId, userId, date }` uniqueness, `session.withTransaction()`, and frontend/backend response fields were checked in source. | Preserved the ESM/MERN structure, duplicate-booking protection, transaction approach, and compatible API response conventions. |
+| Pure-MERN verification audit | Identified the leftover SQLite scripts, `/calendars` versus `/calendar` route mismatch, and tracked `.env` files. | Source and package manifests, frontend calendar calls, backend route mounts, and Git tracking were checked. | Removed the obsolete SQL artifacts, corrected the calendar path, and removed environment files from Git tracking. |
+| Security and RBAC hardening | Located availability and roster scoping gaps, cross-pod leave-review gaps, an ungated demo-login path, and a hardcoded JWT fallback. | Availability and roster filters, cross-pod review responses, demo-login gate/audit behavior, and mandatory `JWT_SECRET` configuration were inspected. | Applied caller/pod scoping, cross-pod 403 checks, non-production demo-login gating/audit, and fail-fast secret validation. |
+| Business logic validation and README alignment | Identified missing strict leave-date and overlap checks plus stale Node and demo-password documentation. | Impossible calendar dates, active-leave overlap behavior, Node engine requirement, and seeded credentials were checked against implementation/configuration. | Added strict date validation and a 409 overlap guard and aligned setup documentation with Node v22.5+ and the seeded accounts. |
+
+## Known Limitations
+
+- Roster generation currently operates within a single-month window and uses a deterministic heuristic; review generated schedules before publishing.
+- One-click demo login is for evaluation only and is disabled in production; it can also be disabled elsewhere with `ENABLE_DEMO_LOGIN=false`.
+- MongoDB transactions require a replica set; use an Atlas configuration that supports transactions.
+- The frontend's full ESLint run currently reports 327 errors and 20 warnings, including existing unused-import and React hook diagnostics. The production build passes; lint cleanup remains separate work.
+- Screenshots and a hosted demo link remain to be added; see the placeholder above.

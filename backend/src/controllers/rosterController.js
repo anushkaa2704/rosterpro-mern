@@ -16,6 +16,40 @@ function isValidId(val) {
   return Boolean(val) && mongoose.Types.ObjectId.isValid(String(val));
 }
 
+async function buildRosterAssignmentScope(user) {
+  if (user.role === 'EMPLOYEE') return { userId: user.id };
+  if (user.role !== 'POD_LEAD' || !isValidId(user.podId)) return null;
+
+  const memberIds = await PodMembership.distinct('userId', { podId: user.podId });
+  return {
+    $or: [
+      { podId: user.podId },
+      { userId: { $in: [...new Set([user.id, ...memberIds.map(String)])] } }
+    ]
+  };
+}
+
+async function canAccessRoster(user, roster) {
+  if (user.role === 'ADMIN') return true;
+  if (isOwnPodRoster(user, roster)) return true;
+
+  const assignmentScope = await buildRosterAssignmentScope(user);
+  if (!assignmentScope) return false;
+  return Boolean(await RosterAssignment.exists({
+    rosterId: roster._id,
+    status: { $ne: 'CANCELLED' },
+    ...assignmentScope
+  }));
+}
+
+function isOwnPodRoster(user, roster) {
+  return Boolean(
+    user.podId &&
+    roster.scope === 'POD' &&
+    String(roster.scopeId) === String(user.podId)
+  );
+}
+
 function serializeRoster(r, totalAssignments = 0, summary = null) {
   return {
     id: r._id.toString(),
@@ -38,14 +72,14 @@ function serializeRoster(r, totalAssignments = 0, summary = null) {
   };
 }
 
-function serializeVersion(v) {
+function serializeVersion(v, includeSummary = true) {
   return {
     id: v._id.toString(),
     roster_id: v.rosterId.toString(),
     version_number: v.versionNumber,
     status: v.status,
-    summary_json: v.summaryJson ? JSON.stringify(v.summaryJson) : null,
-    summary: v.summaryJson || null,
+    summary_json: includeSummary && v.summaryJson ? JSON.stringify(v.summaryJson) : null,
+    summary: includeSummary ? v.summaryJson || null : null,
     change_summary: v.changeSummary || '',
     created_by: v.createdBy?._id?.toString() || v.createdBy?.toString() || null,
     created_by_name: v.createdBy?.name || null,
@@ -55,10 +89,13 @@ function serializeVersion(v) {
 
 async function resolveTargetVersionId(rosterId, explicitVersionId = null, assignmentId = null) {
   if (explicitVersionId && isValidId(explicitVersionId)) {
-    return String(explicitVersionId);
+    const version = await RosterVersion.findOne({ _id: explicitVersionId, rosterId }).select('_id').lean();
+    return version?._id?.toString() || null;
   }
   if (assignmentId && isValidId(assignmentId)) {
-    const asgn = await RosterAssignment.findById(assignmentId).select('rosterVersionId').lean();
+    const asgn = await RosterAssignment.findOne({ _id: assignmentId, rosterId })
+      .select('rosterVersionId')
+      .lean();
     if (asgn?.rosterVersionId) return asgn.rosterVersionId.toString();
   }
   const latest = await RosterVersion.findOne({ rosterId })
@@ -74,6 +111,36 @@ function escapeCsv(str) {
 }
 
 export const rosterController = {
+  authorizeRosterScope: async (req, res, next) => {
+    try {
+      if (!isValidId(req.params.id)) return next();
+      const roster = await Roster.findById(req.params.id).select('_id scope scopeId').lean();
+      if (!roster || await canAccessRoster(req.user, roster)) return next();
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden. This roster is outside your assigned scope.'
+      });
+    } catch (error) {
+      console.error('[rosterController.authorizeRosterScope Error]', error);
+      return res.status(500).json({ success: false, message: 'Failed to authorize roster access.' });
+    }
+  },
+
+  authorizePodCoverageScope: async (req, res, next) => {
+    try {
+      if (req.user.role === 'ADMIN' || !isValidId(req.params.id)) return next();
+      const roster = await Roster.findById(req.params.id).select('_id scope scopeId').lean();
+      if (!roster || isOwnPodRoster(req.user, roster)) return next();
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden. Coverage reports are limited to your assigned pod.'
+      });
+    } catch (error) {
+      console.error('[rosterController.authorizePodCoverageScope Error]', error);
+      return res.status(500).json({ success: false, message: 'Failed to authorize coverage access.' });
+    }
+  },
+
   /**
    * Pre-generation Input Validation
    */
@@ -156,18 +223,44 @@ export const rosterController = {
       if (scope) filter.scope = scope;
       if (status) filter.status = status;
 
-      const rosterDocs = await Roster.find(filter)
+      let rosterDocs = await Roster.find(filter)
         .populate('generatedBy', 'name')
         .populate('publishedBy', 'name')
         .sort({ createdAt: -1 })
         .lean();
+
+      let assignmentScope = null;
+      if (req.user.role !== 'ADMIN') {
+        assignmentScope = await buildRosterAssignmentScope(req.user);
+        const rosterIdsToCheck = rosterDocs.map((r) => r._id);
+        const assignedRosterIds = assignmentScope && rosterIdsToCheck.length
+          ? await RosterAssignment.distinct('rosterId', {
+              rosterId: { $in: rosterIdsToCheck },
+              status: { $ne: 'CANCELLED' },
+              ...assignmentScope
+            })
+          : [];
+        const assignedRosterSet = new Set(assignedRosterIds.map(String));
+        rosterDocs = rosterDocs.filter((roster) => (
+          (req.user.podId &&
+            roster.scope === 'POD' &&
+            String(roster.scopeId) === String(req.user.podId)) ||
+          assignedRosterSet.has(roster._id.toString())
+        ));
+      }
 
       const rosterIds = rosterDocs.map((r) => r._id);
 
       const [assignmentCounts, versions] = await Promise.all([
         rosterIds.length
           ? RosterAssignment.aggregate([
-              { $match: { rosterId: { $in: rosterIds }, status: { $ne: 'CANCELLED' } } },
+              {
+                $match: {
+                  rosterId: { $in: rosterIds },
+                  status: { $ne: 'CANCELLED' },
+                  ...(assignmentScope || {})
+                }
+              },
               { $group: { _id: '$rosterId', count: { $sum: 1 } } }
             ])
           : [],
@@ -188,7 +281,9 @@ export const rosterController = {
         return serializeRoster(
           r,
           countMap.get(key) || 0,
-          summaryMap.get(`${key}_${r.currentVersion}`) || null
+          req.user.role === 'ADMIN'
+            ? summaryMap.get(`${key}_${r.currentVersion}`) || null
+            : null
         );
       });
 
@@ -217,18 +312,27 @@ export const rosterController = {
       if (!rosterDoc) {
         return res.status(404).json({ success: false, message: 'Roster not found.' });
       }
+      if (!(await canAccessRoster(req.user, rosterDoc))) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden. This roster is outside your assigned scope.'
+        });
+      }
 
       const versionDocs = await RosterVersion.find({ rosterId: id })
         .populate('createdBy', 'name')
         .sort({ versionNumber: -1 })
         .lean();
 
-      const versions = versionDocs.map(serializeVersion);
+      const includeSummary = req.user.role === 'ADMIN';
+      const versions = versionDocs.map((version) => serializeVersion(version, includeSummary));
       const currentVersion =
         versions.find((v) => v.version_number === rosterDoc.currentVersion) || versions[0] || null;
+      const assignmentScope = await buildRosterAssignmentScope(req.user);
       const totalAssignments = await RosterAssignment.countDocuments({
         rosterId: id,
-        status: { $ne: 'CANCELLED' }
+        status: { $ne: 'CANCELLED' },
+        ...(assignmentScope || {})
       });
 
       return res.json({
@@ -255,8 +359,33 @@ export const rosterController = {
 
       const { versionId, date, brandId, processId, podId, userId } = req.query;
 
-      const roster = await Roster.findById(id).select('_id').lean();
+      const roster = await Roster.findById(id).select('_id scope scopeId').lean();
       if (!roster) return res.status(404).json({ success: false, message: 'Roster not found.' });
+      if (!(await canAccessRoster(req.user, roster))) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden. This roster is outside your assigned scope.'
+        });
+      }
+
+      if (userId && userId !== 'ALL' && !isValidId(userId)) {
+        return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+      }
+      if (podId && podId !== 'ALL' && !isValidId(podId)) {
+        return res.status(400).json({ success: false, message: 'Invalid pod ID.' });
+      }
+      if (req.user.role !== 'ADMIN' && podId && (podId === 'ALL' || String(podId) !== String(req.user.podId))) {
+        return res.status(403).json({ success: false, message: 'Forbidden. You can only access your assigned pod.' });
+      }
+      if (req.user.role === 'EMPLOYEE' && userId && userId !== 'ALL' && String(userId) !== String(req.user.id)) {
+        return res.status(403).json({ success: false, message: 'Forbidden. You can only access your own assignments.' });
+      }
+      if (req.user.role === 'POD_LEAD' && userId && userId !== 'ALL' && String(userId) !== String(req.user.id)) {
+        const membership = await PodMembership.exists({ userId, podId: req.user.podId });
+        if (!membership) {
+          return res.status(403).json({ success: false, message: 'Forbidden. Employee is not in your assigned pod.' });
+        }
+      }
 
       const targetVersionId = await resolveTargetVersionId(id, versionId);
       const filter = { rosterId: id, status: { $ne: 'CANCELLED' } };
@@ -273,11 +402,12 @@ export const rosterController = {
         filter.$or = orConds;
       }
 
-      if (userId && isValidId(userId)) filter.userId = userId;
+      if (userId && userId !== 'ALL') filter.userId = userId;
       if (date) filter.date = date;
       if (brandId && isValidId(brandId)) filter.brandId = brandId;
       if (processId && isValidId(processId)) filter.processId = processId;
       if (podId && isValidId(podId)) filter.podId = podId;
+      if (req.user.role === 'EMPLOYEE') filter.userId = req.user.id;
 
       const docs = await RosterAssignment.find(filter)
         .populate('userId', 'name employeeId email')
@@ -356,10 +486,17 @@ export const rosterController = {
 
       const roster = await Roster.findById(id).lean();
       if (!roster) return res.status(404).json({ success: false, message: 'Roster not found.' });
+      if (req.user.role !== 'ADMIN' && !isOwnPodRoster(req.user, roster)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden. Coverage reports are limited to your assigned pod.'
+        });
+      }
 
-      let targetVersionId = req.query.versionId && isValidId(req.query.versionId)
-        ? String(req.query.versionId)
-        : null;
+      let targetVersionId = await resolveTargetVersionId(id, req.query.versionId);
+      if (req.query.versionId && !targetVersionId) {
+        return res.status(404).json({ success: false, message: 'Roster version not found.' });
+      }
       if (!targetVersionId) {
         const curVer = await RosterVersion.findOne({
           rosterId: id,
@@ -430,9 +567,10 @@ export const rosterController = {
       const roster = await Roster.findById(id).lean();
       if (!roster) return res.status(404).json({ success: false, message: 'Roster not found.' });
 
-      let targetVersionId = req.query.versionId && isValidId(req.query.versionId)
-        ? String(req.query.versionId)
-        : null;
+      let targetVersionId = await resolveTargetVersionId(id, req.query.versionId);
+      if (req.query.versionId && !targetVersionId) {
+        return res.status(404).json({ success: false, message: 'Roster version not found.' });
+      }
       if (!targetVersionId) {
         const curVer = await RosterVersion.findOne({
           rosterId: id,
@@ -678,6 +816,32 @@ export const rosterController = {
       const { versionId, podId, brandId, processId, userId, employeeId } = req.query;
       const roster = await Roster.findById(id).lean();
       if (!roster) return res.status(404).json({ success: false, message: 'Roster not found.' });
+      if (!(await canAccessRoster(req.user, roster))) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden. This roster is outside your assigned scope.'
+        });
+      }
+
+      const targetUserId = userId || employeeId;
+      if (podId && podId !== 'ALL' && !isValidId(podId)) {
+        return res.status(400).json({ success: false, message: 'Invalid pod ID.' });
+      }
+      if (req.user.role !== 'ADMIN' && podId && podId !== 'ALL' && String(podId) !== String(req.user.podId)) {
+        return res.status(403).json({ success: false, message: 'Forbidden. You can only access your assigned pod.' });
+      }
+      if (targetUserId && targetUserId !== 'ALL' && !isValidId(targetUserId)) {
+        return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+      }
+      if (req.user.role === 'EMPLOYEE' && targetUserId && targetUserId !== 'ALL' && String(targetUserId) !== String(req.user.id)) {
+        return res.status(403).json({ success: false, message: 'Forbidden. You can only export your own assignments.' });
+      }
+      if (req.user.role === 'POD_LEAD' && targetUserId && targetUserId !== 'ALL' && String(targetUserId) !== String(req.user.id)) {
+        const membership = await PodMembership.exists({ userId: targetUserId, podId: req.user.podId });
+        if (!membership) {
+          return res.status(403).json({ success: false, message: 'Forbidden. Employee is not in your assigned pod.' });
+        }
+      }
 
       const targetVersionId = await resolveTargetVersionId(id, versionId);
       if (!targetVersionId) {
@@ -688,16 +852,20 @@ export const rosterController = {
       if (req.user.role === 'EMPLOYEE') {
         filter.userId = req.user.id;
       } else if (req.user.role === 'POD_LEAD' && req.user.podId && isValidId(req.user.podId)) {
-        filter.podId = req.user.podId;
+        const memberIds = await PodMembership.distinct('userId', { podId: req.user.podId });
+        filter.$or = [
+          { podId: req.user.podId },
+          { userId: { $in: [...new Set([req.user.id, ...memberIds.map(String)])] } }
+        ];
       } else if (podId && podId !== 'ALL' && isValidId(podId)) {
         filter.podId = podId;
       }
       if (brandId && brandId !== 'ALL' && isValidId(brandId)) filter.brandId = brandId;
       if (processId && processId !== 'ALL' && isValidId(processId)) filter.processId = processId;
-      const targetUserId = userId || employeeId;
       if (targetUserId && targetUserId !== 'ALL' && isValidId(targetUserId)) {
         filter.userId = targetUserId;
       }
+      if (req.user.role === 'EMPLOYEE') filter.userId = req.user.id;
 
       const rows = await RosterAssignment.find(filter)
         .populate('userId', 'name employeeId')
@@ -820,6 +988,12 @@ export const rosterController = {
 
       const roster = await Roster.findById(id).lean();
       if (!roster) return res.status(404).json({ success: false, message: 'Roster not found.' });
+      if (req.user.role !== 'ADMIN' && !isOwnPodRoster(req.user, roster)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden. Coverage reports are limited to your assigned pod.'
+        });
+      }
 
       const targetVersionId = await resolveTargetVersionId(id, req.query.versionId);
       if (!targetVersionId) {
@@ -1060,7 +1234,8 @@ export const rosterController = {
         .sort({ versionNumber: -1 })
         .lean();
 
-      const versions = versionDocs.map(serializeVersion);
+      const includeSummary = req.user.role === 'ADMIN';
+      const versions = versionDocs.map((version) => serializeVersion(version, includeSummary));
       return res.json({ success: true, count: versions.length, versions });
     } catch (error) {
       console.error('[rosterController.getVersions Error]', error);
@@ -1100,9 +1275,18 @@ export const rosterController = {
         return res.status(404).json({ success: false, message: 'One or both versions not found.' });
       }
 
+      const assignmentScope = await buildRosterAssignmentScope(req.user);
       const [assign1, assign2] = await Promise.all([
-        RosterAssignment.find({ rosterVersionId: ver1._id, status: { $ne: 'CANCELLED' } }).lean(),
-        RosterAssignment.find({ rosterVersionId: ver2._id, status: { $ne: 'CANCELLED' } }).lean()
+        RosterAssignment.find({
+          rosterVersionId: ver1._id,
+          status: { $ne: 'CANCELLED' },
+          ...(assignmentScope || {})
+        }).lean(),
+        RosterAssignment.find({
+          rosterVersionId: ver2._id,
+          status: { $ne: 'CANCELLED' },
+          ...(assignmentScope || {})
+        }).lean()
       ]);
 
       const keyOf = (a) =>

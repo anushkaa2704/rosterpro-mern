@@ -372,7 +372,7 @@ export const rosterGenerationService = {
         metadata: { rosterId: persisted.rosterId, versionNumber: persisted.versionNumber }
       });
     } catch {
-      // Non-blocking during phased migration while notifications remain on legacy SQLite
+      // Notification delivery is non-blocking for roster generation.
     }
 
     return {
