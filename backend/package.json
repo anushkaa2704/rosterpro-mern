@@ -1,0 +1,28 @@
+{
+  "name": "rosterpro-backend",
+  "version": "1.0.0",
+  "description": "RosterPro Smart Workforce & Roster Management System - Backend API",
+  "main": "src/server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "seed": "node src/database/seed.js",
+    "db:scenario": "node src/database/seed-rubric-scenario.js",
+    "db:inspect": "node src/database/inspect-db.js",
+    "test:e2e": "node src/database/verify-rubric-e2e.js",
+    "migrate:mysql": "node src/database/migrate-to-mysql.js",
+    "clean:mysql": "node src/database/clean-mysql.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.2",
+    "mysql2": "^3.24.6"
+  }
+}
