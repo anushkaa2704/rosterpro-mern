@@ -1,5 +1,5 @@
 import React from 'react';
-import { Layers, Shield, Calendar, MapPin, ExternalLink, Heart } from 'lucide-react';
+import { Layers, Shield, Calendar, ExternalLink, Heart } from 'lucide-react';
 
 export default function Footer() {
   const currentYear = new Date().getFullYear();
@@ -28,11 +28,6 @@ export default function Footer() {
             <p className="text-xs sm:text-sm text-[#9CA3AF] leading-relaxed max-w-sm mb-5 font-normal">
               Enterprise Workforce & Roster Management System built for multi-brand D2C customer operations, omnichannel support pods, and frontline specialists.
             </p>
-
-            <div className="flex items-center gap-2 text-xs text-[#C5C5C8]">
-              <MapPin className="w-4 h-4 text-[#FF4D6D] shrink-0" />
-              <span>Ghatkopar West, Mumbai, Maharashtra, India</span>
-            </div>
 
             <div className="mt-4 flex items-center gap-2 text-xs text-emerald-400 font-mono">
               <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
@@ -116,8 +111,6 @@ export default function Footer() {
           </div>
           <div className="flex items-center gap-4 text-xs">
             <span>Confidential & Proprietary</span>
-            <span>•</span>
-            <span className="text-white">Mumbai, IN</span>
           </div>
         </div>
       </div>

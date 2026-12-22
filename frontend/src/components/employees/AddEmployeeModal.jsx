@@ -15,7 +15,7 @@ export default function AddEmployeeModal({ isOpen, onClose, onEmployeeCreated, p
     employmentType: 'FULL_TIME',
     status: 'ACTIVE',
     joiningDate: new Date().toISOString().split('T')[0],
-    workLocation: 'Headquarters (Mumbai)',
+    workLocation: 'Headquarters',
     adminNotes: '',
     podId: '',
     primaryBrandId: '',
@@ -367,7 +367,7 @@ export default function AddEmployeeModal({ isOpen, onClose, onEmployeeCreated, p
                   onChange={handleChange}
                   className="w-full bg-[#1A1A1D] border border-white/15 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-[#C3073F]"
                 >
-                  <option value="Headquarters (Mumbai)">Headquarters (Mumbai)</option>
+                  <option value="Headquarters">Headquarters</option>
                   <option value="Bengaluru Hub">Bengaluru Hub</option>
                   <option value="Remote / Hybrid">Remote / Hybrid</option>
                 </select>

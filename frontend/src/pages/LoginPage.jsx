@@ -75,12 +75,12 @@ export default function LoginPage() {
           </p>
         </div>
 
-        {/* 1-Click Assessment Personas Grid */}
+        {/* 1-Click Demo Personas Grid */}
         <div className="mb-8">
           <div className="flex items-center justify-between mb-3 px-1">
             <span className="text-xs uppercase tracking-wider font-bold text-[#D1D5DB] flex items-center gap-1.5">
               <Sparkles className="w-3.5 h-3.5 text-[#C3073F]" />
-              Assessment Quick Switcher (1-Click Login)
+              Demo Quick Switcher (1-Click Login)
             </span>
             <span className="text-[11px] text-[#9CA3AF]">Zero credentials required</span>
           </div>

@@ -58,7 +58,7 @@ export async function seedMongoDB() {
     department: 'Operations Management',
     employmentType: 'FULL_TIME',
     joiningDate: new Date('2024-01-15'),
-    workLocation: 'Headquarters (Mumbai)',
+    workLocation: 'Headquarters',
     adminNotes: 'Master admin with system-wide authorization',
     isLead: false
   });
@@ -74,7 +74,7 @@ export async function seedMongoDB() {
     department: 'Operations',
     employmentType: 'FULL_TIME',
     joiningDate: new Date('2024-03-01'),
-    workLocation: 'Headquarters (Mumbai)',
+    workLocation: 'Headquarters',
     isLead: true
   });
 

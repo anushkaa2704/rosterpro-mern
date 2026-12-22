@@ -31,7 +31,7 @@ export default function EditEmployeeModal({ isOpen, onClose, employee, onEmploye
         employmentType: employee.employment_type || 'FULL_TIME',
         status: employee.status || 'ACTIVE',
         joiningDate: employee.joining_date || '',
-        workLocation: employee.work_location || 'Headquarters (Mumbai)',
+        workLocation: employee.work_location || 'Headquarters',
         adminNotes: employee.admin_notes || '',
         podId: employee.pod_id ? String(employee.pod_id) : (pods[0]?.id ? String(pods[0].id) : ''),
         primaryBrandId: employee.primary_brand_id ? String(employee.primary_brand_id) : (brands[0]?.id ? String(brands[0].id) : ''),
@@ -250,7 +250,7 @@ export default function EditEmployeeModal({ isOpen, onClose, employee, onEmploye
                 onChange={handleChange}
                 className="w-full bg-[#1A1A1D] border border-white/15 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-[#C3073F]"
               >
-                <option value="Headquarters (Mumbai)">Headquarters (Mumbai)</option>
+                <option value="Headquarters">Headquarters</option>
                 <option value="Bengaluru Hub">Bengaluru Hub</option>
                 <option value="Remote / Hybrid">Remote / Hybrid</option>
               </select>
